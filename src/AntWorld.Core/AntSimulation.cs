@@ -40,6 +40,13 @@ namespace AntWorld.Core
         private const float WallStreakWindow = 3f;      // hitting a wall again within this many seconds of the last
                                                         // detour keeps the same side and follows it for longer
         private const int MaxWallStreak = 6;
+        private const float ReturningWallFollowLimit = 30f; // carrying ants follow until home is clear; this is a safety cap
+        private const float WallTouchMargin = 2f;   // a wall-following ant within this much of touching still counts as on the wall, and lines up with it
+        private const float WallLostDistance = 2f;  // a wall-following ant stops once it has walked this far without touching the wall
+        private const float WallExitDot = 0.2f;
+        private const float WallEndOvershoot = 8f;
+        private const float TrailProgressTime = 4f;      // an ant following a trail that hasn't got this many seconds...
+        private const float TrailProgressDistance = 20f; // ...this far from where it was is circling: it gets bored  // how far a carrying ant walks on past a wall end before turning home, so it clears the tip     // a carrying ant leaves the wall once home is this far on the open side of it
         private const float WallSegmentLength = 4f;     // walls are built from segments this long
         private const float WallEdgeMargin = 15f;       // walls stay this far inside the world edges
         private const float WallGap = 15f;              // walls keep this far from each other and from themselves,
@@ -92,7 +99,7 @@ namespace AntWorld.Core
         }
 
         /// <summary>A copy of the settings this simulation was created with.</summary>
-        public SimulationSettings Settings { get; }
+        public SimulationSettings Settings { get; private set; }
 
         /// <summary>All colonies. Stable for the simulation's lifetime.</summary>
         public IReadOnlyList<Colony> Colonies => _colonies;
@@ -206,8 +213,12 @@ namespace AntWorld.Core
             int id = 0;
             foreach (var colony in _colonies)
             {
+                colony.TargetPopulation = Settings.Colonies[colony.Id].AntCount; // may have been changed live
                 for (int n = 0; n < colony.TargetPopulation; n++)
+                {
+                    if (id == _ants.Count) _ants.Add(new Ant(id, colony));
                     BringToLife(_ants[id++], colony, atNest: !Settings.RandomStartPositions);
+                }
             }
             for (int i = _ants.Count - 1; i >= id; i--)
             {
@@ -268,9 +279,114 @@ namespace AntWorld.Core
             ant.DetourSide = 0;
             ant.DetourStreak = 0;
             ant.TimeSinceDetour = float.MaxValue;
+            ant.TimeSinceWallContact = 0f;
+            ant.WallClearTimeLeft = 0f;
             ant.PushVelocity = Vec2.Zero;
             ant.TimeUntilDirectionChange = RandomDirectionInterval();
             ant.IsLookingForFight = RandomFloat() < colony.Aggression;
+            ant.IsGuard = RandomFloat() < colony.GuardFraction;
+        }
+
+        /// <summary>
+        /// Changes a colony's settings while the simulation runs (e.g. from a settings panel). Personality
+        /// multipliers take effect immediately, for living ants too; AntCount and NestPosition take effect on the
+        /// next Restart. Name and colour are kept. Throws ArgumentException if the values are invalid.
+        /// </summary>
+        public void UpdateColonySettings(int colonyIndex, ColonySettings settings)
+        {
+            if (colonyIndex < 0 || colonyIndex >= _colonies.Length) throw new ArgumentOutOfRangeException(nameof(colonyIndex));
+            if (settings == null) throw new ArgumentNullException(nameof(settings));
+
+            var copy = settings.Clone();
+            copy.Name = Settings.Colonies[colonyIndex].Name;
+            copy.ColorHex = Settings.Colonies[colonyIndex].ColorHex;
+            var check = Settings.Clone();
+            check.Colonies[colonyIndex] = copy;
+            check.Validate();
+
+            Settings.Colonies[colonyIndex] = copy;
+            var colony = _colonies[colonyIndex];
+            colony.ApplyPersonality(copy);
+            foreach (var ant in colony.Ants)
+            {
+                ant.Speed = Settings.AntSpeed * colony.SpeedMultiplier;
+                ant.SenseRadius = Settings.SenseRadius * colony.SenseMultiplier;
+            }
+            RebalanceGuards(colony);
+        }
+
+        /// <summary>
+        /// Moves the colony's share of guards toward its GuardFraction. Births and deaths call this with
+        /// <paramref name="tolerance"/> = GuardRoleTolerance and one change, so an ant switches role only once the
+        /// share has drifted too far; a settings change calls it with no tolerance to correct at once.
+        /// </summary>
+        private void RebalanceGuards(Colony colony, float tolerance = 0f, int maxChanges = int.MaxValue)
+        {
+            int living = 0, guards = 0;
+            foreach (var ant in colony.Ants)
+            {
+                if (!ant.IsAlive) continue;
+                living++;
+                if (ant.IsGuard) guards++;
+            }
+            if (living == 0) return;
+            if (MathF.Abs((float)guards / living - colony.GuardFraction) <= tolerance) return;
+
+            int wanted = (int)MathF.Round(living * colony.GuardFraction);
+            for (int change = 0; change < maxChanges && guards != wanted; change++)
+            {
+                // Promote the idle forager nearest the nest; stand down the guard furthest from it.
+                bool promote = guards < wanted;
+                Ant? pick = null;
+                float pickDistance = 0f;
+                foreach (var ant in colony.Ants)
+                {
+                    if (!ant.IsAlive || ant.IsGuard != !promote) continue;
+                    if (promote && (ant.State != AntState.Searching || ant.CarriedSugar != null)) continue;
+                    float d = Vec2.DistanceSquared(ant.Position, colony.NestPosition);
+                    if (pick == null || (promote ? d < pickDistance : d > pickDistance)) { pick = ant; pickDistance = d; }
+                }
+                if (pick == null) break;
+                pick.IsGuard = promote;
+                guards += promote ? 1 : -1;
+            }
+        }
+
+        /// <summary>
+        /// Changes the world settings (everything except the colonies, which keep their current values: use
+        /// UpdateColonySettings for those) while the simulation runs. Most take effect at once; walls, nest placement,
+        /// start positions and initial sugar apply on the next Restart. Changing the grid size or pheromone cell size
+        /// restarts the simulation. Throws ArgumentException if the values are invalid.
+        /// </summary>
+        public void UpdateSettings(SimulationSettings settings)
+        {
+            if (settings == null) throw new ArgumentNullException(nameof(settings));
+            var copy = settings.Clone();
+            copy.Colonies = Settings.Colonies.ConvertAll(c => c.Clone());
+            copy.Validate();
+
+            bool restart = copy.GridWidth != Settings.GridWidth || copy.GridHeight != Settings.GridHeight ||
+                           copy.PheromoneCellSize != Settings.PheromoneCellSize;
+            Settings = copy;
+
+            foreach (var colony in _colonies)
+            {
+                colony.SetNestSizing(Settings.NestAreaPerAnt, Settings.MinNestRadius);
+                foreach (var ant in colony.Ants)
+                {
+                    ant.Speed = Settings.AntSpeed * colony.SpeedMultiplier;
+                    ant.SenseRadius = Settings.SenseRadius * colony.SenseMultiplier;
+                }
+            }
+
+            if (restart)
+            {
+                bool wasRunning = IsRunning;
+                foreach (var colony in _colonies)
+                    colony.Pheromones = new PheromoneMap(Settings.GridWidth, Settings.GridHeight, Settings.PheromoneCellSize);
+                Reset();
+                if (wasRunning) Play();
+            }
         }
 
         /// <summary>A new ant hatches at the colony's nest, reusing a faded-away ant object if there is one.</summary>
@@ -287,6 +403,7 @@ namespace AntWorld.Core
                 _ants.Add(ant);
             }
             BringToLife(ant, colony, atNest: true);
+            RebalanceGuards(colony, Settings.GuardRoleTolerance, maxChanges: 1);
             return ant;
         }
 
@@ -302,6 +419,7 @@ namespace AntWorld.Core
             ant.Health = 0f;
             ant.Visibility = 1f;
             ant.Colony.LivingAntCount--;
+            RebalanceGuards(ant.Colony, Settings.GuardRoleTolerance, maxChanges: 1);
             ant.ScuffleOpponent = null;
             ant.ScuffleTimeLeft = 0f;
             ant.PushVelocity = Vec2.Zero;
@@ -519,8 +637,9 @@ namespace AntWorld.Core
         /// <summary>A carrying ant marks the ground it walks over; its trail weakens the further it gets from the sugar.</summary>
         private void LayPheromone(Ant ant, float h)
         {
-            if (Settings.PheromoneDepositRate <= 0f) return;
-            ant.Colony.Pheromones.Deposit(ant.Position, Settings.PheromoneDepositRate * ant.TrailStrength * h, Settings.PheromoneMax);
+            float rate = Settings.PheromoneDepositRate * ant.Colony.PheromoneStrength;
+            if (rate <= 0f) return;
+            ant.Colony.Pheromones.Deposit(ant.Position, rate * ant.TrailStrength * h, Settings.PheromoneMax);
             ant.TrailStrength *= MathF.Exp(-h / Settings.PheromoneTrailFade);
         }
 
@@ -546,10 +665,11 @@ namespace AntWorld.Core
             {
                 float angle = (following ? ant.TrailHeading : ant.Heading) + (following ? TrailFanAngles[k] : k * TwoPi / TrailSenseDirections);
                 var dir = Vec2.FromAngle(angle);
-                float v = map.SampleNearby(ant.Position + dir * Settings.PheromoneSenseDistance);
+                var sample = ant.Position + dir * Settings.PheromoneSenseDistance;
+                float v = map.SampleNearby(sample);
                 if (v < Settings.PheromoneThreshold) continue;
                 float score = v * (1f + TrailOutwardBias * Dot(dir, awayFromNest));
-                if (score > bestScore)
+                if (score > bestScore && CanSee(ant.Position, sample)) // no smelling through walls
                 {
                     bestScore = score;
                     best = angle;
@@ -704,7 +824,8 @@ namespace AntWorld.Core
             if (ant.State == AntState.ReturningToNest)
                 LayPheromone(ant, h);
 
-            Wobble(ant, h);
+            if (!ant.IsFollowingWall)
+                Wobble(ant, h); // a wall-following ant is guided by the wall
             Move(ant, walkSpeed, h);
             CollideWithWalls(ant);
 
@@ -728,8 +849,29 @@ namespace AntWorld.Core
             if (ant.TrailIgnoreTime > 0f)
                 ant.TrailIgnoreTime -= h;
 
-            // While following a wall, keep doing that rather than steering straight back into it.
-            if (ant.IsFollowingWall) return;
+            // While following a wall, slide along it rather than steering straight back into it. Stop once off
+            // the wall, or, when carrying sugar, as soon as home lies on the open side of it.
+            if (ant.IsFollowingWall)
+            {
+                ant.TimeSinceWallContact += h;
+                bool lost = ant.TimeSinceWallContact * ant.Speed > WallLostDistance;
+                bool homeIsClear = ant.State == AntState.ReturningToNest &&
+                    Dot((ant.Colony.NestPosition - ant.Position).Normalized, ant.WallNormal) > WallExitDot;
+                if (!lost && !homeIsClear) return;
+                ant.DetourTimeLeft = 0f;
+            }
+
+            if (ant.WallClearTimeLeft > 0f)
+            {
+                ant.WallClearTimeLeft -= h;
+                if (ant.State == AntState.ReturningToNest) return;
+            }
+
+            if (ant.IsGuard && ant.State == AntState.Searching)
+            {
+                ant.Heading = TurnTowards(ant.Heading, GuardDirection(ant), Settings.TurnRate * h);
+                return;
+            }
 
             float? targetAngle = null;
             if (ant.State == AntState.ReturningToNest)
@@ -764,6 +906,27 @@ namespace AntWorld.Core
                     if (targetAngle.HasValue)
                         ant.TrailHeading = targetAngle.Value;
 
+                    // Circling on a blob of trail without getting anywhere: give up on it too.
+                    if (targetAngle.HasValue)
+                    {
+                        if (!wasFollowingTrail) { ant.TrailAnchor = ant.Position; ant.TrailAnchorTime = 0f; }
+                        ant.TrailAnchorTime += h;
+                        if (ant.TrailAnchorTime >= TrailProgressTime)
+                        {
+                            bool stuck = Vec2.DistanceSquared(ant.Position, ant.TrailAnchor) < Sq(TrailProgressDistance);
+                            ant.TrailAnchor = ant.Position;
+                            ant.TrailAnchorTime = 0f;
+                            if (stuck)
+                            {
+                                targetAngle = null;
+                                ant.IsFollowingTrail = false;
+                                ant.TrailIgnoreTime = 2f * TrailBoredomTime;
+                                ant.Heading = RandomAngle();
+                                ant.TimeUntilDirectionChange = RandomDirectionInterval();
+                            }
+                        }
+                    }
+
                     // Reached the end of the trail and there's no sugar: it's stale. Wander off and ignore
                     // trails for a while, rather than circling the empty spot until the trail evaporates.
                     if (wasFollowingTrail && !targetAngle.HasValue)
@@ -779,6 +942,26 @@ namespace AntWorld.Core
                 ant.Heading = TurnTowards(ant.Heading, targetAngle.Value, Settings.TurnRate * h);
             else if (timerExpired)
                 ant.Heading = RandomAngle();
+        }
+
+        /// <summary>A guard heads for an enemy near its nest, otherwise circles the nest.</summary>
+        private float GuardDirection(Ant ant)
+        {
+            var nest = ant.Colony.NestPosition;
+            float orbit = ant.Colony.NestRadius + Settings.GuardOrbitDistance;
+
+            if (ant.EncounterCooldown <= 0f)
+            {
+                var enemy = NearestEnemy(ant, ant.SenseRadius, carryingOnly: false);
+                if (enemy != null && Vec2.Distance(enemy.Position, nest) <= orbit + Settings.GuardChaseRange)
+                    return (enemy.Position - ant.Position).Angle;
+            }
+
+            // Anticlockwise along the orbit, turning in or out to correct the distance.
+            var offset = ant.Position - nest;
+            float distance = offset.Length;
+            if (distance < 1e-3f) return RandomAngle();
+            return offset.Angle + MathF.PI / 2f + MathF.Atan((distance - orbit) / 10f);
         }
 
         /// <summary>Random heading wobble: a random walk on the angle, independent of step size.</summary>
@@ -829,7 +1012,19 @@ namespace AntWorld.Core
                 bool hit = false;
                 foreach (var wall in _walls)
                 {
-                    if (!wall.TryGetClosestPoint(position, reach, out var closest, out float dSq)) continue;
+                    float touch = ant.IsFollowingWall && pass == 0 ? reach + WallTouchMargin : reach;
+                    if (!wall.TryGetClosestPoint(position, touch, out var closest, out float dSq, out bool atEnd)) continue;
+
+                    if (dSq > reach * reach)
+                    {
+                        // Following, and just clear of the wall: still on it. Line up with it so gentle bends are followed.
+                        if (atEnd) { LeaveWallEnd(ant, (position - closest).Normalized); continue; }
+                        var off = (position - closest).Normalized;
+                        ant.WallNormal = off;
+                        ant.TimeSinceWallContact = 0f;
+                        ant.Heading = (ant.DetourSide >= 0 ? new Vec2(-off.Y, off.X) : new Vec2(off.Y, -off.X)).Angle;
+                        continue;
+                    }
                     hit = true;
 
                     var normal = dSq > 1e-10f ? (position - closest) * (1f / MathF.Sqrt(dSq)) : -Vec2.FromAngle(ant.Heading);
@@ -842,6 +1037,11 @@ namespace AntWorld.Core
 
                     var direction = Vec2.FromAngle(ant.Heading);
                     float into = Dot(direction, normal);
+                    if (ant.IsFollowingWall)
+                    {
+                        ant.WallNormal = normal;
+                        ant.TimeSinceWallContact = 0f;
+                    }
                     if (into >= 0f) continue; // already moving away from the wall
 
                     if (ant.IsScuffling)
@@ -851,25 +1051,42 @@ namespace AntWorld.Core
                         continue;
                     }
 
+                    if (atEnd)
+                    {
+                        // The end of a wall: no point following it. Slide off and carry on (see LeaveWallEnd).
+                        ant.Heading = (direction - normal * into).Angle;
+                        LeaveWallEnd(ant, normal);
+                        continue;
+                    }
+
                     if (!ant.IsFollowingWall)
                     {
                         // Hit again soon after the last detour: keep going the same way round, for longer.
-                        bool repeat = ant.TimeSinceDetour < WallStreakWindow && ant.DetourSide != 0;
+                        // (A carrying ant always picks the side toward home instead.)
+                        bool repeat = ant.TimeSinceDetour < WallStreakWindow && ant.DetourSide != 0 &&
+                                      ant.State != AntState.ReturningToNest;
                         if (repeat)
                         {
                             ant.DetourStreak = Math.Min(ant.DetourStreak + 1, MaxWallStreak);
                         }
                         else
                         {
-                            // Fresh hit: slide whichever way is closer to where it was heading.
+                            // Fresh hit: slide whichever way is closer to where it wants to go (home, if carrying).
                             ant.DetourStreak = 0;
-                            var slide = direction - normal * into;
+                            var goal = ant.State == AntState.ReturningToNest
+                                ? (HomewardWallEnd(wall, position, ant.Colony.NestPosition) - position).Normalized
+                                : direction;
+                            var slide = goal - normal * Dot(goal, normal);
                             ant.DetourSide = slide.LengthSquared < 0.04f
                                 ? (RandomFloat() < 0.5f ? 1 : -1)
                                 : (normal.X * slide.Y - normal.Y * slide.X >= 0f ? 1 : -1);
                         }
-                        ant.DetourTimeLeft = RandomRange(MinWallFollowTime, MaxWallFollowTime) * (1 + ant.DetourStreak);
+                        ant.DetourTimeLeft = ant.State == AntState.ReturningToNest
+                            ? ReturningWallFollowLimit
+                            : RandomRange(MinWallFollowTime, MaxWallFollowTime) * (1 + ant.DetourStreak);
                         ant.TimeSinceDetour = 0f;
+                        ant.WallNormal = normal;
+                        ant.TimeSinceWallContact = 0f;
                     }
 
                     // Slide along the wall on the chosen side (normal rotated by +/-90 degrees).
@@ -882,10 +1099,38 @@ namespace AntWorld.Core
             ant.Position = ClampToWorld(position);
         }
 
+        /// <summary>The end of the wall that makes the shorter way home: to the end, then straight to the nest.</summary>
+        private static Vec2 HomewardWallEnd(Wall wall, Vec2 position, Vec2 nest)
+        {
+            var a = wall.Points[0];
+            var b = wall.Points[wall.Points.Count - 1];
+            float viaA = Vec2.Distance(position, a) + Vec2.Distance(a, nest);
+            float viaB = Vec2.Distance(position, b) + Vec2.Distance(b, nest);
+            return viaA <= viaB ? a : b;
+        }
+
+        /// <summary>
+        /// At the end of a wall an ant stops following it: a wandering ant heads off in a random direction away from
+        /// the wall; a carrying ant goes back to heading straight for home (Steer turns it).
+        /// </summary>
+        private void LeaveWallEnd(Ant ant, Vec2 awayFromWall)
+        {
+            bool wasFollowing = ant.IsFollowingWall;
+            ant.DetourTimeLeft = 0f;
+            if (ant.State == AntState.ReturningToNest && wasFollowing && ant.Speed > 0f)
+                ant.WallClearTimeLeft = WallEndOvershoot / ant.Speed;
+            if (ant.State == AntState.Searching && (wasFollowing || ant.TimeSinceDetour > WallStreakWindow))
+            {
+                ant.Heading = awayFromWall.Angle + RandomRange(-1.2f, 1.2f);
+                ant.TimeUntilDirectionChange = RandomDirectionInterval();
+            }
+        }
+
         private void HandleSugar(Ant ant)
         {
             if (ant.State == AntState.Searching)
             {
+                if (ant.IsGuard) return; // guards stay on duty
                 var sugar = FindSugar(ant, Settings.PickupRadius, Settings.PickupRadius);
                 if (sugar == null) return;
 
@@ -1075,7 +1320,7 @@ namespace AntWorld.Core
             foreach (var sugar in _groundSugar)
             {
                 float dSq = Vec2.DistanceSquared(ant.Position, sugar.Position);
-                if (dSq <= groundSq && dSq < bestSq)
+                if (dSq <= groundSq && dSq < bestSq && (groundRadius <= Settings.PickupRadius || CanSee(ant.Position, sugar.Position)))
                 {
                     bestSq = dSq;
                     nearest = sugar;
@@ -1091,7 +1336,7 @@ namespace AntWorld.Core
                 foreach (var sugar in colony.Stock)
                 {
                     float dSq = Vec2.DistanceSquared(ant.Position, sugar.Position);
-                    if (dSq <= storeSq && dSq < bestSq)
+                    if (dSq <= storeSq && dSq < bestSq && (enemyStoreRadius <= Settings.PickupRadius || CanSee(ant.Position, sugar.Position)))
                     {
                         bestSq = dSq;
                         nearest = sugar;
@@ -1111,13 +1356,22 @@ namespace AntWorld.Core
                 if (!other.IsAlive || !ant.IsEnemyOf(other) || other.IsScuffling) continue;
                 if (carryingOnly && !other.IsCarryingSugar) continue;
                 float dSq = Vec2.DistanceSquared(ant.Position, other.Position);
-                if (dSq <= bestSq)
+                if (dSq <= bestSq && CanSee(ant.Position, other.Position))
                 {
                     bestSq = dSq;
                     nearest = other;
                 }
             }
             return nearest;
+        }
+
+        /// <summary>Ants can't sense sugar or enemies through walls.</summary>
+        private bool CanSee(Vec2 from, Vec2 to)
+        {
+            foreach (var wall in _walls)
+                if (wall.Blocks(from, to))
+                    return false;
+            return true;
         }
 
         private bool NearAWall(Vec2 p, float distance)

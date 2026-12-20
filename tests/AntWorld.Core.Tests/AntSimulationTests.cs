@@ -81,21 +81,22 @@ public class AntSimulationTests
     }
 
     [Fact]
-    public void Defaults_ColonyPersonalities()
+    public void Defaults_ColoniesDifferOnlyInPheromoneStrength()
     {
         var sim = Create();
-        var (red, blue, green, purple) = (sim.Colonies[0], sim.Colonies[1], sim.Colonies[2], sim.Colonies[3]);
+        var c = sim.Colonies;
 
-        float speed = sim.Settings.AntSpeed, sense = sim.Settings.SenseRadius;
-
-        Assert.True(red.ThieveryMultiplier > 1f);
-        Assert.All(blue.Ants, a => Assert.Equal(speed * 1.4f, a.Speed, 1e-3f));
-        Assert.All(red.Ants, a => Assert.Equal(speed, a.Speed, 1e-4f));
-        Assert.All(green.Ants, a => Assert.Equal(sense * green.SenseMultiplier, a.SenseRadius, 1e-3f));
-        Assert.True(green.SenseMultiplier > 1f);
-        Assert.All(red.Ants, a => Assert.Equal(sense, a.SenseRadius, 1e-4f));
-        Assert.True(purple.PushMultiplier > 1f);
-        Assert.All(new[] { red, blue, green }, c => Assert.InRange(c.Aggression, 0.01f, purple.Aggression - 0.01f));
+        for (int i = 1; i < c.Count; i++)
+        {
+            Assert.True(c[i].PheromoneStrength > c[i - 1].PheromoneStrength);
+            Assert.Equal(c[0].SpeedMultiplier, c[i].SpeedMultiplier);
+            Assert.Equal(c[0].SenseMultiplier, c[i].SenseMultiplier);
+            Assert.Equal(c[0].ThieveryMultiplier, c[i].ThieveryMultiplier);
+            Assert.Equal(c[0].PushMultiplier, c[i].PushMultiplier);
+            Assert.Equal(c[0].Aggression, c[i].Aggression);
+        }
+        Assert.Equal("Red", c[0].Name);
+        Assert.Equal("Purple", c[3].Name);
     }
 
     [Fact]

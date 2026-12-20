@@ -74,6 +74,9 @@ namespace AntWorld.Core
         /// <summary>How far away this ant notices sugar and enemies (includes its colony's multiplier).</summary>
         public float SenseRadius { get; internal set; }
 
+        /// <summary>True for a guard: it stays by its nest and attacks enemies that come near.</summary>
+        public bool IsGuard { get; internal set; }
+
         /// <summary>True while an aggressive ant is heading for any enemy it can sense.</summary>
         public bool IsLookingForFight { get; internal set; }
 
@@ -94,6 +97,11 @@ namespace AntWorld.Core
         internal int DetourSide;           // +1 / -1: which way along the wall it is following
         internal int DetourStreak;         // wall hits in quick succession; each one follows the wall for longer
         internal float TimeSinceDetour = float.MaxValue;
+        internal Vec2 WallNormal;          // away from the wall being followed, at the last contact
+        internal float TimeSinceWallContact;
+        internal float WallClearTimeLeft;
+        internal Vec2 TrailAnchor;          // where the ant was at the last trail-progress check
+        internal float TrailAnchorTime;     // seconds since then   // a carrying ant keeps going straight past a wall end for this long before turning home
         internal float TrailIgnoreTime;    // after a trail led nowhere, ignore trails for a while
         internal float TrailStrength;
         internal float TrailHeading;       // the way along the trail a following ant chose to go      // pheromone laid per second while carrying; fades on the way home

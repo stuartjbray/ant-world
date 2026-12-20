@@ -13,8 +13,8 @@ namespace AntWorld.Core
         private readonly List<Ant> _ants = new List<Ant>();
         private readonly List<Sugar> _stock = new List<Sugar>();
 
-        private readonly float _nestAreaPerAnt;
-        private readonly float _minNestRadius;
+        private float _nestAreaPerAnt;
+        private float _minNestRadius;
         private int _livingAntCount;
 
         internal Colony(int id, ColonySettings settings, float nestAreaPerAnt, float minNestRadius)
@@ -26,11 +26,26 @@ namespace AntWorld.Core
             ColorHex = settings.ColorHex;
             NestPosition = settings.NestPosition;
             UpdateNestRadius();
+            ApplyPersonality(settings);
+        }
+
+        internal void SetNestSizing(float nestAreaPerAnt, float minNestRadius)
+        {
+            _nestAreaPerAnt = nestAreaPerAnt;
+            _minNestRadius = minNestRadius;
+            UpdateNestRadius();
+        }
+
+        /// <summary>Copies the personality multipliers (not name, colour, nest or ant count) from settings.</summary>
+        internal void ApplyPersonality(ColonySettings settings)
+        {
             SpeedMultiplier = settings.SpeedMultiplier;
             SenseMultiplier = settings.SenseMultiplier;
             ThieveryMultiplier = settings.ThieveryMultiplier;
             PushMultiplier = settings.PushMultiplier;
             Aggression = settings.Aggression;
+            PheromoneStrength = settings.PheromoneStrength;
+            GuardFraction = settings.GuardFraction;
         }
 
         public int Id { get; }
@@ -53,19 +68,25 @@ namespace AntWorld.Core
         public PheromoneMap Pheromones { get; internal set; } = null!;
 
         /// <summary>See <see cref="ColonySettings.SpeedMultiplier"/>.</summary>
-        public float SpeedMultiplier { get; }
+        public float SpeedMultiplier { get; private set; }
 
         /// <summary>See <see cref="ColonySettings.SenseMultiplier"/>.</summary>
-        public float SenseMultiplier { get; }
+        public float SenseMultiplier { get; private set; }
 
         /// <summary>See <see cref="ColonySettings.ThieveryMultiplier"/>.</summary>
-        public float ThieveryMultiplier { get; }
+        public float ThieveryMultiplier { get; private set; }
 
         /// <summary>See <see cref="ColonySettings.PushMultiplier"/>.</summary>
-        public float PushMultiplier { get; }
+        public float PushMultiplier { get; private set; }
 
         /// <summary>See <see cref="ColonySettings.Aggression"/>.</summary>
-        public float Aggression { get; }
+        public float Aggression { get; private set; }
+
+        /// <summary>See <see cref="ColonySettings.PheromoneStrength"/>.</summary>
+        public float PheromoneStrength { get; private set; }
+
+        /// <summary>See <see cref="ColonySettings.GuardFraction"/>.</summary>
+        public float GuardFraction { get; private set; }
 
         /// <summary>This colony's ants that are alive or still fading away after death.</summary>
         public IReadOnlyList<Ant> Ants => _ants;

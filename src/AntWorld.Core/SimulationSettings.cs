@@ -43,6 +43,18 @@ namespace AntWorld.Core
         /// </summary>
         public float Aggression { get; set; } = 0.35f;
 
+        /// <summary>
+        /// Multiplies how much pheromone these ants lay when carrying sugar home. Stronger trails last
+        /// longer and can be smelt further along, so more ants find the sugar. 0 = lays no trail.
+        /// </summary>
+        public float PheromoneStrength { get; set; } = 1f;
+
+        /// <summary>
+        /// 0..1: share of the ants that stay home as guards. Guards circle the nest, never collect sugar,
+        /// and attack any enemy that comes near it.
+        /// </summary>
+        public float GuardFraction { get; set; } = 0.1f;
+
         public ColonySettings Clone() => (ColonySettings)MemberwiseClone();
     }
 
@@ -62,19 +74,33 @@ namespace AntWorld.Core
 
         /// <summary>
         /// The colonies. Ants of different colonies are enemies.
-        /// Default: four colonies of 50 ants (nests placed at random unless RandomNestPositions is off). All of them pick fights (Aggression 0.35);
-        /// Purple far more often.
+        /// Default: a pheromone test - four colonies of 50 ants, identical except for PheromoneStrength,
+        /// from Red (weak) to Purple (strong).
         /// </summary>
+        // public List<ColonySettings> Colonies { get; set; } = new List<ColonySettings>
+        // {
+        //     new ColonySettings { Name = "Red", ColorHex = "#E5484D", NestPosition = new Vec2(150f, 375f), AntCount = 50, PheromoneStrength = 0.25f },
+        //     new ColonySettings { Name = "Blue", ColorHex = "#3E7BFA", NestPosition = new Vec2(650f, 375f), AntCount = 50, PheromoneStrength = 0.75f },
+        //     new ColonySettings { Name = "Green", ColorHex = "#30A46C", NestPosition = new Vec2(150f, 125f), AntCount = 50, PheromoneStrength = 1.5f },
+        //     new ColonySettings { Name = "Purple", ColorHex = "#9B5DE5", NestPosition = new Vec2(650f, 125f), AntCount = 50, PheromoneStrength = 3f },
+        // };
+
+        // Previous colony personalities, kept for later:
+        // /// <summary>
+        // /// The colonies. Ants of different colonies are enemies.
+        // /// Default: four colonies of 50 ants (nests placed at random unless RandomNestPositions is off). All of them pick fights (Aggression 0.35);
+        // /// Purple far more often.
+        // /// </summary>
         public List<ColonySettings> Colonies { get; set; } = new List<ColonySettings>
         {
             // Thieves: snatch sugar from enemies far more often, and spot enemy stores from further away.
-            new ColonySettings { Name = "Red", ColorHex = "#E5484D", NestPosition = new Vec2(150f, 375f), AntCount = 50, ThieveryMultiplier = 2f },
+            new ColonySettings { Name = "Red", ColorHex = "#E5484D", NestPosition = new Vec2(150f, 375f), AntCount = 50, ThieveryMultiplier = 3f },
             // Fast.
-            new ColonySettings { Name = "Blue", ColorHex = "#3E7BFA", NestPosition = new Vec2(650f, 375f), AntCount = 50, SpeedMultiplier = 1.4f },
+            new ColonySettings { Name = "Blue", ColorHex = "#3E7BFA", NestPosition = new Vec2(650f, 375f), AntCount = 50, SpeedMultiplier = 1.8f },
             // Keen senses.
-            new ColonySettings { Name = "Green", ColorHex = "#30A46C", NestPosition = new Vec2(150f, 125f), AntCount = 50, SenseMultiplier = 3.0f },
+            new ColonySettings { Name = "Green", ColorHex = "#30A46C", NestPosition = new Vec2(150f, 125f), AntCount = 50, SenseMultiplier = 4.0f },
             // Very aggressive: go looking for fights most of the time, shove and hurt enemies twice as hard.
-            new ColonySettings { Name = "Purple", ColorHex = "#9B5DE5", NestPosition = new Vec2(650f, 125f), AntCount = 50, Aggression = 0.8f, PushMultiplier = 2f },
+            new ColonySettings { Name = "Purple", ColorHex = "#9B5DE5", NestPosition = new Vec2(650f, 125f), AntCount = 50, Aggression = 0.6f, PushMultiplier = 1.5f },
         };
 
         /// <summary>
@@ -97,6 +123,19 @@ namespace AntWorld.Core
 
         /// <summary>Smallest distance between two randomly placed nests (relaxed if they won't fit).</summary>
         public float NestSpacing { get; set; } = 200f;
+
+        /// <summary>How far outside the nest's edge guards circle.</summary>
+        public float GuardOrbitDistance { get; set; } = 15f;
+
+        /// <summary>Guards attack enemies within their sense radius that are no further than this beyond their orbit.</summary>
+        public float GuardChaseRange { get; set; } = 40f;
+
+        /// <summary>
+        /// When an ant is born or dies, and the colony's share of guards differs from its GuardFraction by more than
+        /// this (0..1), one ant changes role: the idle forager nearest the nest becomes a guard, or the guard
+        /// furthest from it goes foraging.
+        /// </summary>
+        public float GuardRoleTolerance { get; set; } = 0.05f;
 
         // ---- Movement ----
 
@@ -262,7 +301,7 @@ namespace AntWorld.Core
         public float MaxWallLength { get; set; } = 100f;
 
         /// <summary>Wall thickness in grid units.</summary>
-        public float WallThickness { get; set; } = 5f;
+        public float WallThickness { get; set; } = 2f;
 
         /// <summary>How much walls bend: random change in direction per 4-unit segment, in radians.</summary>
         public float WallWiggliness { get; set; } = 0.05f;
@@ -309,10 +348,15 @@ namespace AntWorld.Core
                 Require(colony.SenseMultiplier >= 0f, nameof(ColonySettings.SenseMultiplier), $"of colony '{colony.Name}' cannot be negative");
                 Require(colony.ThieveryMultiplier >= 0f, nameof(ColonySettings.ThieveryMultiplier), $"of colony '{colony.Name}' cannot be negative");
                 Require(colony.PushMultiplier >= 0f, nameof(ColonySettings.PushMultiplier), $"of colony '{colony.Name}' cannot be negative");
+                Require(colony.PheromoneStrength >= 0f, nameof(ColonySettings.PheromoneStrength), $"of colony '{colony.Name}' cannot be negative");
+                Require(colony.GuardFraction >= 0f && colony.GuardFraction <= 1f, nameof(ColonySettings.GuardFraction), $"of colony '{colony.Name}' must be between 0 and 1");
                 Require(colony.Aggression >= 0f && colony.Aggression <= 1f, nameof(ColonySettings.Aggression), $"of colony '{colony.Name}' must be between 0 and 1");
             }
             Require(NestAreaPerAnt >= 0f, nameof(NestAreaPerAnt), "cannot be negative");
             Require(MinNestRadius > 0f, nameof(MinNestRadius), "must be positive");
+            Require(GuardOrbitDistance >= 0f, nameof(GuardOrbitDistance), "cannot be negative");
+            Require(GuardChaseRange >= 0f, nameof(GuardChaseRange), "cannot be negative");
+            Require(GuardRoleTolerance >= 0f && GuardRoleTolerance <= 1f, nameof(GuardRoleTolerance), "must be between 0 and 1");
             Require(AntSpeed >= 0f, nameof(AntSpeed), "cannot be negative");
             Require(MinDirectionChangeInterval > 0f, nameof(MinDirectionChangeInterval), "must be positive");
             Require(MaxDirectionChangeInterval >= MinDirectionChangeInterval, nameof(MaxDirectionChangeInterval),

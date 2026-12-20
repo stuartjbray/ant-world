@@ -17,6 +17,8 @@ internal sealed class MainForm : Form
     private readonly Label _statusLabel;
     private readonly TrackBar _speedSlider;
     private readonly Label _speedLabel;
+    private readonly ColonySettingsPanel _settingsPanel;
+    private readonly CheckBox _settingsToggle;
     private readonly System.Windows.Forms.Timer _frameTimer;
     private readonly Stopwatch _clock = new();
     private TimeSpan _lastFrame;
@@ -40,6 +42,7 @@ internal sealed class MainForm : Form
         _playButton = MakeButton("Play", (_, _) => _simulation.Play());
         _stopButton = MakeButton("Stop", (_, _) => _simulation.Stop());
         _restartButton = MakeButton("Restart", (_, _) => _simulation.Restart());
+        _settingsToggle = new CheckBox { Text = "Settings", Appearance = Appearance.Button, AutoSize = true, Height = 28 };
         _statusLabel = new Label { AutoSize = true, Margin = new Padding(12, 10, 0, 0) };
 
         var speedCaption = new Label { Text = "Speed", AutoSize = true, Margin = new Padding(16, 10, 0, 0) };
@@ -67,11 +70,20 @@ internal sealed class MainForm : Form
             Padding = new Padding(6),
             WrapContents = false,
         };
-        toolbar.Controls.AddRange([_playButton, _stopButton, _restartButton, speedCaption, _speedSlider, _speedLabel, _statusLabel]);
+        toolbar.Controls.AddRange([_playButton, _stopButton, _restartButton, _settingsToggle, speedCaption, _speedSlider, _speedLabel, _statusLabel]);
 
         _gridView = new GridView(_simulation) { Dock = DockStyle.Fill };
 
+        _settingsPanel = new ColonySettingsPanel(_simulation) { Dock = DockStyle.Right, Visible = false };
+        _settingsToggle.CheckedChanged += (_, _) =>
+        {
+            // Collapsible: widen the window so the world keeps its size.
+            _settingsPanel.Visible = _settingsToggle.Checked;
+            Width += _settingsToggle.Checked ? ColonySettingsPanel.PanelWidth : -ColonySettingsPanel.PanelWidth;
+        };
+
         Controls.Add(_gridView);
+        Controls.Add(_settingsPanel);
         Controls.Add(toolbar);
 
         _frameTimer = new System.Windows.Forms.Timer { Interval = 16 }; // ~60 fps

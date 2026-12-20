@@ -32,7 +32,7 @@ internal sealed class GridView : Control
     private const float TrailFullStrength = 0.25f; // pheromone level drawn at full opacity
     private const int TrailMaxAlpha = 110;
 
-    private sealed record ColonyPaint(SolidBrush Ant, Pen Heading, SolidBrush NestFill, Pen NestRing, string Label) : IDisposable
+    private sealed record ColonyPaint(SolidBrush Ant, Pen Heading, SolidBrush NestFill, Pen NestRing) : IDisposable
     {
         public void Dispose()
         {
@@ -62,8 +62,7 @@ internal sealed class GridView : Control
                 new SolidBrush(color),
                 new Pen(color, 1.5f),
                 new SolidBrush(Color.FromArgb(70, color)),
-                new Pen(color, 2f),
-                DescribeColony(c));
+                new Pen(color, 2f));
         }).ToArray();
     }
 
@@ -75,6 +74,7 @@ internal sealed class GridView : Control
         if (colony.SpeedMultiplier > 1f) traits.Add("fast");
         if (colony.SenseMultiplier > 1f) traits.Add("keen senses");
         if (colony.Aggression > 0.5f || colony.PushMultiplier > 1f) traits.Add("aggressive");
+        if (colony.PheromoneStrength != 1f) traits.Add($"scent x{colony.PheromoneStrength:0.##}");
         return traits.Count == 0 ? colony.Name : $"{colony.Name} - {string.Join(", ", traits)}";
     }
 
@@ -114,13 +114,14 @@ internal sealed class GridView : Control
         foreach (var colony in _simulation.Colonies)
         {
             var paint = _colonyPaint[colony.Id];
-            var size = g.MeasureString(paint.Label, _labelFont);
+            string label = DescribeColony(colony);
+            var size = g.MeasureString(label, _labelFont);
             var nest = ToScreen(colony.NestPosition);
             float gap = colony.NestRadius * scale + 14;
             float x = Math.Clamp(nest.X - size.Width / 2, originX + 2, originX + gridW * scale - size.Width - 2);
             float y = nest.Y - gap - size.Height;
             if (y < originY + 2) y = nest.Y + gap;
-            g.DrawString(paint.Label, _labelFont, paint.Ant, x, y);
+            g.DrawString(label, _labelFont, paint.Ant, x, y);
         }
 
         // Walls.
@@ -183,6 +184,8 @@ internal sealed class GridView : Control
 
             g.DrawLine(paint.Heading, p, tip);
             g.FillEllipse(paint.Ant, p.X - antRadius, p.Y - antRadius, antRadius * 2, antRadius * 2);
+            if (ant.IsGuard)
+                g.DrawEllipse(Pens.White, p.X - antRadius - 1, p.Y - antRadius - 1, antRadius * 2 + 2, antRadius * 2 + 2);
 
             float health = ant.Health / _simulation.Settings.AntMaxHealth;
             if (health < 1f)

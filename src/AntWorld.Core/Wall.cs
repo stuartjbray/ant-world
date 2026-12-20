@@ -44,8 +44,13 @@ namespace AntWorld.Core
         /// The closest point on the wall's centre line to <paramref name="p"/>, if that is within
         /// <paramref name="maxDistance"/>; otherwise false.
         /// </summary>
-        internal bool TryGetClosestPoint(Vec2 p, float maxDistance, out Vec2 closest, out float distanceSquared)
+        internal bool TryGetClosestPoint(Vec2 p, float maxDistance, out Vec2 closest, out float distanceSquared) =>
+            TryGetClosestPoint(p, maxDistance, out closest, out distanceSquared, out _);
+
+        /// <summary>As above; <paramref name="atEnd"/> is true when the closest point is one of the wall's two ends.</summary>
+        internal bool TryGetClosestPoint(Vec2 p, float maxDistance, out Vec2 closest, out float distanceSquared, out bool atEnd)
         {
+            atEnd = false;
             closest = default;
             distanceSquared = float.MaxValue;
 
@@ -65,8 +70,36 @@ namespace AntWorld.Core
                     closest = c;
                 }
             }
-            return distanceSquared <= limitSq;
+            if (distanceSquared <= limitSq)
+            {
+                atEnd = Vec2.DistanceSquared(closest, _points[0]) < 1e-8f ||
+                        Vec2.DistanceSquared(closest, _points[_points.Length - 1]) < 1e-8f;
+                return true;
+            }
+            return false;
         }
+
+        /// <summary>True if the straight line from a to b crosses this wall (its centre line).</summary>
+        internal bool Blocks(Vec2 a, Vec2 b)
+        {
+            if (MathF.Max(a.X, b.X) < _minX || MathF.Min(a.X, b.X) > _maxX ||
+                MathF.Max(a.Y, b.Y) < _minY || MathF.Min(a.Y, b.Y) > _maxY)
+                return false;
+            for (int i = 0; i < _points.Length - 1; i++)
+                if (SegmentsCross(a, b, _points[i], _points[i + 1]))
+                    return true;
+            return false;
+        }
+
+        private static bool SegmentsCross(Vec2 p1, Vec2 p2, Vec2 q1, Vec2 q2)
+        {
+            float d1 = Cross(q2 - q1, p1 - q1), d2 = Cross(q2 - q1, p2 - q1);
+            if ((d1 > 0f) == (d2 > 0f)) return false;
+            float d3 = Cross(p2 - p1, q1 - p1), d4 = Cross(p2 - p1, q2 - p1);
+            return (d3 > 0f) != (d4 > 0f);
+        }
+
+        private static float Cross(Vec2 a, Vec2 b) => a.X * b.Y - a.Y * b.X;
 
         internal bool IsWithin(Vec2 p, float distance) => TryGetClosestPoint(p, distance, out _, out _);
 
