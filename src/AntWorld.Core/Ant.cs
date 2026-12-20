@@ -100,6 +100,7 @@ namespace AntWorld.Core
         internal Vec2 WallNormal;          // away from the wall being followed, at the last contact
         internal float TimeSinceWallContact;
         internal float WallClearTimeLeft;
+        internal float SenseTimeLeft;       // seconds until a trail-less ant next sniffs all round for a trail
         internal Vec2 TrailAnchor;          // where the ant was at the last trail-progress check
         internal float TrailAnchorTime;     // seconds since then   // a carrying ant keeps going straight past a wall end for this long before turning home
         internal float TrailIgnoreTime;    // after a trail led nowhere, ignore trails for a while

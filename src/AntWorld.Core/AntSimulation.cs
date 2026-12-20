@@ -45,6 +45,7 @@ namespace AntWorld.Core
         private const float WallLostDistance = 2f;  // a wall-following ant stops once it has walked this far without touching the wall
         private const float WallExitDot = 0.2f;
         private const float WallEndOvershoot = 8f;
+        private const float SenseInterval = 0.1f; // seconds between a trail-less ant's sniffs all round for a trail (staggered across ants)
         private const float TrailProgressTime = 4f;      // an ant following a trail that hasn't got this many seconds...
         private const float TrailProgressDistance = 20f; // ...this far from where it was is circling: it gets bored  // how far a carrying ant walks on past a wall end before turning home, so it clears the tip     // a carrying ant leaves the wall once home is this far on the open side of it
         private const float WallSegmentLength = 4f;     // walls are built from segments this long
@@ -68,6 +69,13 @@ namespace AntWorld.Core
         private readonly List<Sugar> _groundSugar = new List<Sugar>();    // cubes lying on the ground
         private readonly Stack<Sugar> _decayedSugar = new Stack<Sugar>(); // decayed cubes, reused for new sugar
         private readonly List<Wall> _walls = new List<Wall>();
+
+        // Spatial lookups, rebuilt each tick, so ants only check what's near them.
+        private const float GridCellSize = 32f;
+        private SpatialGrid<Ant> _antGrid = null!;     // living ants, as of the end of the last tick
+        private SpatialGrid<Sugar> _sugarGrid = null!; // ground sugar, as of the start of this tick
+        private readonly List<Ant> _nearAnts = new List<Ant>();
+        private readonly List<Sugar> _nearSugar = new List<Sugar>();
         private readonly Random _seedSource;
         private Random _random;
         private double _accumulator;
@@ -239,6 +247,26 @@ namespace AntWorld.Core
                 if (placed == 0) break;
             }
             _timeUntilSugarSpawn = RandomSugarSpawnInterval();
+
+            _antGrid = new SpatialGrid<Ant>(Settings.GridWidth, Settings.GridHeight, GridCellSize);
+            _sugarGrid = new SpatialGrid<Sugar>(Settings.GridWidth, Settings.GridHeight, GridCellSize);
+            BuildAntGrid();
+            BuildSugarGrid();
+        }
+
+        private void BuildAntGrid()
+        {
+            _antGrid.Clear();
+            foreach (var ant in _ants)
+                if (ant.IsAlive)
+                    _antGrid.Add(ant, ant.Position);
+        }
+
+        private void BuildSugarGrid()
+        {
+            _sugarGrid.Clear();
+            foreach (var sugar in _groundSugar)
+                _sugarGrid.Add(sugar, sugar.Position);
         }
 
         /// <summary>
@@ -281,6 +309,7 @@ namespace AntWorld.Core
             ant.TimeSinceDetour = float.MaxValue;
             ant.TimeSinceWallContact = 0f;
             ant.WallClearTimeLeft = 0f;
+            ant.SenseTimeLeft = RandomFloat() * SenseInterval;
             ant.PushVelocity = Vec2.Zero;
             ant.TimeUntilDirectionChange = RandomDirectionInterval();
             ant.IsLookingForFight = RandomFloat() < colony.Aggression;
@@ -559,6 +588,7 @@ namespace AntWorld.Core
             DecayStoredSugar(h);
             FadeDeadAnts(h);
             EvaporatePheromones(h);
+            BuildSugarGrid();
 
             // Births can add ants to the list mid-tick; newborns wait for the next tick.
             for (int i = 0, count = _ants.Count; i < count; i++)
@@ -567,6 +597,7 @@ namespace AntWorld.Core
                     UpdateAnt(_ants[i], h);
             }
 
+            BuildAntGrid();
             StartNewScuffles();
             ElapsedTime += h;
         }
@@ -880,68 +911,82 @@ namespace AntWorld.Core
             }
             else
             {
-                if (ant.EncounterCooldown <= 0f)
-                {
-                    // Aggressive ants looking for a fight go for any enemy; thieves go for enemies carrying sugar.
-                    Ant? enemy = null;
-                    if (ant.IsLookingForFight)
-                        enemy = NearestEnemy(ant, ant.SenseRadius, carryingOnly: false);
-                    if (enemy == null && ant.Colony.ThieveryMultiplier > 1f)
-                        enemy = NearestEnemy(ant, ant.SenseRadius * (ant.Colony.ThieveryMultiplier - 1f), carryingOnly: true);
-                    if (enemy != null)
-                        targetAngle = (enemy.Position - ant.Position).Angle;
-                }
-
-                if (!targetAngle.HasValue)
-                {
-                    var sugar = FindSugar(ant, ant.SenseRadius, ant.SenseRadius * ant.Colony.ThieveryMultiplier);
-                    if (sugar != null)
-                        targetAngle = (sugar.Position - ant.Position).Angle;
-                }
-
-                if (!targetAngle.HasValue && ant.TrailIgnoreTime <= 0f)
-                {
-                    targetAngle = TrailDirection(ant, wasFollowingTrail);
-                    ant.IsFollowingTrail = targetAngle.HasValue;
-                    if (targetAngle.HasValue)
-                        ant.TrailHeading = targetAngle.Value;
-
-                    // Circling on a blob of trail without getting anywhere: give up on it too.
-                    if (targetAngle.HasValue)
-                    {
-                        if (!wasFollowingTrail) { ant.TrailAnchor = ant.Position; ant.TrailAnchorTime = 0f; }
-                        ant.TrailAnchorTime += h;
-                        if (ant.TrailAnchorTime >= TrailProgressTime)
-                        {
-                            bool stuck = Vec2.DistanceSquared(ant.Position, ant.TrailAnchor) < Sq(TrailProgressDistance);
-                            ant.TrailAnchor = ant.Position;
-                            ant.TrailAnchorTime = 0f;
-                            if (stuck)
-                            {
-                                targetAngle = null;
-                                ant.IsFollowingTrail = false;
-                                ant.TrailIgnoreTime = 2f * TrailBoredomTime;
-                                ant.Heading = RandomAngle();
-                                ant.TimeUntilDirectionChange = RandomDirectionInterval();
-                            }
-                        }
-                    }
-
-                    // Reached the end of the trail and there's no sugar: it's stale. Wander off and ignore
-                    // trails for a while, rather than circling the empty spot until the trail evaporates.
-                    if (wasFollowingTrail && !targetAngle.HasValue)
-                    {
-                        ant.TrailIgnoreTime = TrailBoredomTime;
-                        ant.Heading = RandomAngle();
-                        ant.TimeUntilDirectionChange = RandomDirectionInterval();
-                    }
-                }
+                ant.SenseTimeLeft -= h;
+                targetAngle = Sense(ant, wasFollowingTrail, h);
             }
 
             if (targetAngle.HasValue)
                 ant.Heading = TurnTowards(ant.Heading, targetAngle.Value, Settings.TurnRate * h);
             else if (timerExpired)
                 ant.Heading = RandomAngle();
+        }
+
+        /// <summary>Chooses what a searching ant goes for: an enemy, sugar, its colony's trail, or nothing (wander).</summary>
+        private float? Sense(Ant ant, bool wasFollowingTrail, float h)
+        {
+            float? targetAngle = null;
+            if (ant.EncounterCooldown <= 0f)
+            {
+                // Aggressive ants looking for a fight go for any enemy; thieves go for enemies carrying sugar.
+                Ant? enemy = null;
+                if (ant.IsLookingForFight)
+                    enemy = NearestEnemy(ant, ant.SenseRadius, carryingOnly: false);
+                if (enemy == null && ant.Colony.ThieveryMultiplier > 1f)
+                    enemy = NearestEnemy(ant, ant.SenseRadius * (ant.Colony.ThieveryMultiplier - 1f), carryingOnly: true);
+                if (enemy != null)
+                    targetAngle = (enemy.Position - ant.Position).Angle;
+            }
+
+            if (!targetAngle.HasValue)
+            {
+                var sugar = FindSugar(ant, ant.SenseRadius, ant.SenseRadius * ant.Colony.ThieveryMultiplier);
+                if (sugar != null)
+                    targetAngle = (sugar.Position - ant.Position).Angle;
+            }
+
+            // Sniffing all round for a trail to join is the costly part, so an ant not yet on one only does it every
+            // SenseInterval (staggered across ants). Once on a trail it checks ahead every tick.
+            bool sniff = wasFollowingTrail || ant.SenseTimeLeft <= 0f;
+            if (!wasFollowingTrail && ant.SenseTimeLeft <= 0f)
+                ant.SenseTimeLeft = SenseInterval;
+            if (!targetAngle.HasValue && ant.TrailIgnoreTime <= 0f && sniff)
+            {
+                targetAngle = TrailDirection(ant, wasFollowingTrail);
+                ant.IsFollowingTrail = targetAngle.HasValue;
+                if (targetAngle.HasValue)
+                    ant.TrailHeading = targetAngle.Value;
+
+                // Circling on a blob of trail without getting anywhere: give up on it too.
+                if (targetAngle.HasValue)
+                {
+                    if (!wasFollowingTrail) { ant.TrailAnchor = ant.Position; ant.TrailAnchorTime = 0f; }
+                    ant.TrailAnchorTime += h;
+                    if (ant.TrailAnchorTime >= TrailProgressTime)
+                    {
+                        bool stuck = Vec2.DistanceSquared(ant.Position, ant.TrailAnchor) < Sq(TrailProgressDistance);
+                        ant.TrailAnchor = ant.Position;
+                        ant.TrailAnchorTime = 0f;
+                        if (stuck)
+                        {
+                            targetAngle = null;
+                            ant.IsFollowingTrail = false;
+                            ant.TrailIgnoreTime = 2f * TrailBoredomTime;
+                            ant.Heading = RandomAngle();
+                            ant.TimeUntilDirectionChange = RandomDirectionInterval();
+                        }
+                    }
+                }
+
+                // Reached the end of the trail and there's no sugar: it's stale. Wander off and ignore
+                // trails for a while, rather than circling the empty spot until the trail evaporates.
+                if (wasFollowingTrail && !targetAngle.HasValue)
+                {
+                    ant.TrailIgnoreTime = TrailBoredomTime;
+                    ant.Heading = RandomAngle();
+                    ant.TimeUntilDirectionChange = RandomDirectionInterval();
+                }
+            }
+            return targetAngle;
         }
 
         /// <summary>A guard heads for an enemy near its nest, otherwise circles the nest.</summary>
@@ -1221,21 +1266,24 @@ namespace AntWorld.Core
         {
             if (_colonies.Length < 2 || Settings.EncounterRadius <= 0f) return;
 
+            // Each ant pairs with the lowest-numbered later enemy in range (same result as checking every pair).
             float radiusSq = Sq(Settings.EncounterRadius);
             for (int i = 0; i < _ants.Count; i++)
             {
                 var a = _ants[i];
                 if (!CanEngage(a)) continue;
 
-                for (int j = i + 1; j < _ants.Count; j++)
+                _antGrid.Query(a.Position, Settings.EncounterRadius, _nearAnts);
+                Ant? partner = null;
+                foreach (var b in _nearAnts)
                 {
-                    var b = _ants[j];
+                    if (b.Id <= a.Id || (partner != null && b.Id >= partner.Id)) continue;
                     if (!a.IsEnemyOf(b) || !CanEngage(b)) continue;
                     if (Vec2.DistanceSquared(a.Position, b.Position) > radiusSq) continue;
-
-                    StartScuffle(a, b);
-                    break;
+                    partner = b;
                 }
+                if (partner != null)
+                    StartScuffle(a, partner);
             }
         }
 
@@ -1317,8 +1365,10 @@ namespace AntWorld.Core
             float bestSq = float.MaxValue;
 
             float groundSq = Sq(groundRadius);
-            foreach (var sugar in _groundSugar)
+            _sugarGrid.Query(ant.Position, groundRadius, _nearSugar);
+            foreach (var sugar in _nearSugar)
             {
+                if (sugar.CarriedBy != null || sugar.StoredIn != null || sugar.IsDecayed) continue; // taken earlier this tick
                 float dSq = Vec2.DistanceSquared(ant.Position, sugar.Position);
                 if (dSq <= groundSq && dSq < bestSq && (groundRadius <= Settings.PickupRadius || CanSee(ant.Position, sugar.Position)))
                 {
@@ -1351,7 +1401,8 @@ namespace AntWorld.Core
         {
             Ant? nearest = null;
             float bestSq = Sq(radius);
-            foreach (var other in _ants)
+            _antGrid.Query(ant.Position, radius, _nearAnts);
+            foreach (var other in _nearAnts)
             {
                 if (!other.IsAlive || !ant.IsEnemyOf(other) || other.IsScuffling) continue;
                 if (carryingOnly && !other.IsCarryingSugar) continue;
