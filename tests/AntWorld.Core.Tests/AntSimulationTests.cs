@@ -10,14 +10,14 @@ public class AntSimulationTests
         new(new SimulationSettings { Seed = seed });
 
     /// <summary>
-    /// Red (nest at 100,250) and Blue (nest at 700,250) with a few ants and no clumsiness, walls or sugar
-    /// unless asked: for precise scenario tests.
+    /// Red (nest at 100,250) and Blue (nest at 700,250) with a few ants starting at their nests, and no clumsiness,
+    /// aggression, walls or sugar unless asked: for precise scenario tests.
     /// </summary>
     private static AntSimulation CreateDuel(int redAnts = 1, int blueAnts = 1, float snatchChance = 0.5f,
         Action<ColonySettings>? red = null, Action<ColonySettings>? blue = null, Action<SimulationSettings>? tweak = null)
     {
-        var redSettings = new ColonySettings { Name = "Red", ColorHex = "#FF0000", NestPosition = new Vec2(100, 250), AntCount = redAnts };
-        var blueSettings = new ColonySettings { Name = "Blue", ColorHex = "#0000FF", NestPosition = new Vec2(700, 250), AntCount = blueAnts };
+        var redSettings = new ColonySettings { Name = "Red", ColorHex = "#FF0000", NestPosition = new Vec2(100, 250), AntCount = redAnts, Aggression = 0f };
+        var blueSettings = new ColonySettings { Name = "Blue", ColorHex = "#0000FF", NestPosition = new Vec2(700, 250), AntCount = blueAnts, Aggression = 0f };
         red?.Invoke(redSettings);
         blue?.Invoke(blueSettings);
 
@@ -29,7 +29,13 @@ public class AntSimulationTests
             InitialSugarCount = 0,
             MaxGroundSugar = 0,
             WallCount = 0,
+            RandomStartPositions = false,
+            RandomNestPositions = false,
             Colonies = [redSettings, blueSettings],
+            // Pinned values the scenarios were written for, independent of the tuned defaults.
+            AntSpeed = 10f, SenseRadius = 30f, EncounterRadius = 5f, WallThickness = 2f,
+            PheromoneTrailFade = 15f, PheromoneLifetime = 60f, PheromoneSenseDistance = 10f, PheromoneMax = 5f,
+            SugarPerNewAnt = 5,
         };
         tweak?.Invoke(settings);
         return new AntSimulation(settings);
@@ -38,7 +44,7 @@ public class AntSimulationTests
     // ------------------------------------------------------------------ setup
 
     [Fact]
-    public void Defaults_FourColoniesOf50_On800x500_StartingAtTheirNests()
+    public void Defaults_FourColoniesOf50_On800x500_ScatteredAtRandom()
     {
         var sim = Create();
 
@@ -50,12 +56,28 @@ public class AntSimulationTests
         Assert.Equal(Enumerable.Range(0, 200), sim.Ants.Select(a => a.Id));
         Assert.All(sim.Ants, a =>
         {
-            Assert.True(Vec2.Distance(a.Position, a.Colony.NestPosition) <= sim.Settings.NestRadius + 1e-3f);
+            AssertInBounds(sim, a.Position);
+            Assert.True(DistanceToNearestWall(sim, a.Position) > sim.Settings.WallThickness / 2 + sim.Settings.AntRadius);
             Assert.Equal(AntState.Searching, a.State);
             Assert.False(a.IsCarryingSugar);
             Assert.False(a.IsScuffling);
         });
         Assert.All(sim.Colonies, c => Assert.Equal(0, c.StockCount));
+        Assert.All(sim.Colonies, c => Assert.Equal(10f, c.NestRadius, 1e-3f));
+
+        // Scattered, not huddled at the nests: every colony has ants in every quarter of the world.
+        Assert.All(sim.Colonies, c =>
+        {
+            var quarters = c.Ants.Select(a => (a.Position.X > 400, a.Position.Y > 250)).Distinct().Count();
+            Assert.Equal(4, quarters);
+        });
+    }
+
+    [Fact]
+    public void AntsCanStartAtTheirNests()
+    {
+        var sim = new AntSimulation(new SimulationSettings { Seed = 1, RandomStartPositions = false });
+        Assert.All(sim.Ants, a => Assert.True(Vec2.Distance(a.Position, a.Colony.NestPosition) <= a.Colony.NestRadius + 1e-3f));
     }
 
     [Fact]
@@ -64,16 +86,16 @@ public class AntSimulationTests
         var sim = Create();
         var (red, blue, green, purple) = (sim.Colonies[0], sim.Colonies[1], sim.Colonies[2], sim.Colonies[3]);
 
-        Assert.Equal(30f, sim.Settings.SenseRadius);
+        float speed = sim.Settings.AntSpeed, sense = sim.Settings.SenseRadius;
 
         Assert.True(red.ThieveryMultiplier > 1f);
-        Assert.All(blue.Ants, a => Assert.Equal(14f, a.Speed, 1e-4f));
-        Assert.All(red.Ants, a => Assert.Equal(10f, a.Speed, 1e-4f));
-        Assert.All(green.Ants, a => Assert.Equal(48f, a.SenseRadius, 1e-4f));
-        Assert.All(red.Ants, a => Assert.Equal(30f, a.SenseRadius, 1e-4f));
-        Assert.True(purple.Aggression > 0f);
+        Assert.All(blue.Ants, a => Assert.Equal(speed * 1.4f, a.Speed, 1e-3f));
+        Assert.All(red.Ants, a => Assert.Equal(speed, a.Speed, 1e-4f));
+        Assert.All(green.Ants, a => Assert.Equal(sense * green.SenseMultiplier, a.SenseRadius, 1e-3f));
+        Assert.True(green.SenseMultiplier > 1f);
+        Assert.All(red.Ants, a => Assert.Equal(sense, a.SenseRadius, 1e-4f));
         Assert.True(purple.PushMultiplier > 1f);
-        Assert.All(new[] { red, blue, green }, c => Assert.Equal(0f, c.Aggression));
+        Assert.All(new[] { red, blue, green }, c => Assert.InRange(c.Aggression, 0.01f, purple.Aggression - 0.01f));
     }
 
     [Fact]
@@ -95,13 +117,13 @@ public class AntSimulationTests
     }
 
     [Fact]
-    public void Defaults_TenWigglyWalls_ClearOfNestsAndEachOther()
+    public void Defaults_UpToThirtyLongWigglyWalls_ClearOfNestsAndEachOther()
     {
         foreach (int seed in new[] { 1, 2, 3, 4, 5 })
         {
             var sim = Create(seed);
 
-            Assert.Equal(10, sim.Walls.Count);
+            Assert.InRange(sim.Walls.Count, sim.Settings.WallCount * 3 / 4, sim.Settings.WallCount); // long walls don't always all fit
             Assert.All(sim.Walls, w =>
             {
                 Assert.Equal(sim.Settings.WallThickness, w.Thickness);
@@ -153,7 +175,7 @@ public class AntSimulationTests
         settings.AntSpeed = 99;
 
         Assert.Equal(50, sim.Settings.Colonies[0].AntCount);
-        Assert.Equal(10f, sim.Settings.AntSpeed);
+        Assert.Equal(new SimulationSettings().AntSpeed, sim.Settings.AntSpeed);
     }
 
     // ------------------------------------------------------------------ play / stop / restart
@@ -209,9 +231,10 @@ public class AntSimulationTests
             Assert.Equal(AntState.Searching, a.State);
             Assert.Null(a.CarriedSugar);
             Assert.Null(a.ScuffleOpponent);
-            Assert.True(Vec2.Distance(a.Position, a.Colony.NestPosition) <= sim.Settings.NestRadius + 1e-3f);
+            Assert.Equal(sim.Settings.AntMaxHealth, a.Health);
         });
         Assert.Equal(sim.Settings.InitialSugarCount, sim.Sugar.Count);
+        Assert.All(sim.Colonies, c => Assert.Equal(0f, CountPheromone(c.Pheromones)));
         Assert.All(sim.Sugar, s => Assert.True(s.IsOnGround));
         Assert.Equal(ants, sim.Ants);
         Assert.NotEqual(walls[0].Points, sim.Walls[0].Points);
@@ -332,18 +355,18 @@ public class AntSimulationTests
     // ------------------------------------------------------------------ sugar spawning and decay
 
     [Fact]
-    public void Sugar_AppearsGradually_UntilTheGroundCapIsReached()
+    public void SugarClusters_AppearGradually_UntilTheGroundCapIsReached()
     {
         var sim = new AntSimulation(new SimulationSettings
         {
             Seed = 1, InitialSugarCount = 0, MaxGroundSugar = 30,
-            MinSugarSpawnInterval = 0.5f, MaxSugarSpawnInterval = 1.5f,
+            MinSugarSpawnInterval = 3f, MaxSugarSpawnInterval = 5f,
             Colonies = [new ColonySettings { NestPosition = new Vec2(400, 250), AntCount = 0 }],
         });
         Assert.Empty(sim.Sugar);
 
         RunFor(sim, 10f);
-        Assert.InRange(sim.GroundSugarCount, 6, 20); // one cube every 0.5..1.5s
+        Assert.InRange(sim.GroundSugarCount, 10, 29); // 2 or 3 clusters of 5..10
 
         RunFor(sim, 60f);
         Assert.Equal(30, sim.GroundSugarCount);
@@ -677,7 +700,8 @@ public class AntSimulationTests
     [Fact]
     public void EmptyHandedEnemy_SnatchesSugar_AndTakesItToItsOwnNest()
     {
-        var sim = CreateDuel(snatchChance: 1f);
+        // No trails: otherwise the robbed ant follows its own fresh trail, meets the thief again and steals it back.
+        var sim = CreateDuel(snatchChance: 1f, tweak: s => s.PheromoneDepositRate = 0f);
         var (red, blue, sugar) = StartScuffleOverSugar(sim);
 
         RunFor(sim, sim.Settings.ScuffleDuration / 2);
@@ -750,6 +774,303 @@ public class AntSimulationTests
     }
 
     // ------------------------------------------------------------------ helpers
+
+    // ------------------------------------------------------------------ health, death and birth
+
+    /// <summary>Puts the duel's red and blue ants face to face and lets them fight it out.</summary>
+    private static void Fight(AntSimulation sim, Ant red, Ant blue)
+    {
+        red.Position = new Vec2(399, 250);
+        blue.Position = new Vec2(401, 250);
+        sim.Step(Frame);
+        Assert.True(red.IsScuffling);
+        RunFor(sim, sim.Settings.ScuffleDuration + Frame);
+    }
+
+    [Fact]
+    public void Fights_CostBothAntsHealth_ScaledByTheOpponentsPush()
+    {
+        var sim = CreateDuel(blue: c => c.PushMultiplier = 2f);
+        var (red, blue) = (sim.Ants[0], sim.Ants[1]);
+        Assert.Equal(100f, red.Health);
+
+        Fight(sim, red, blue);
+
+        Assert.Equal(100f - 2f * sim.Settings.FightDamage, red.Health, 1e-3f);
+        Assert.Equal(100f - sim.Settings.FightDamage, blue.Health, 1e-3f);
+        Assert.True(red.IsAlive && blue.IsAlive);
+    }
+
+    [Fact]
+    public void AntOutOfHealth_Dies_DropsASugar_FadesAway_AndItsObjectIsReusedForANewborn()
+    {
+        var sim = CreateDuel();
+        var (red, blue) = (sim.Ants[0], sim.Ants[1]);
+        var redColony = red.Colony;
+        red.Health = 10f;
+
+        Fight(sim, red, blue);
+
+        Assert.False(red.IsAlive);
+        Assert.False(red.IsScuffling);
+        Assert.False(blue.IsScuffling);
+        Assert.True(blue.IsAlive);
+        Assert.Equal(0, redColony.LivingAntCount);
+        Assert.Equal(1, sim.LivingAntCount);
+        var dropped = Assert.Single(sim.Sugar);
+        Assert.True(dropped.IsOnGround);
+        Assert.True(Vec2.Distance(dropped.Position, red.Position) < 0.01f);
+
+        // Lies still, fading, ignored by enemies.
+        var body = red.Position;
+        blue.Position = body + new Vec2(1, 0);
+        RunFor(sim, sim.Settings.EncounterCooldown + 0.1f);
+        Assert.Equal(body, red.Position);
+        Assert.False(blue.IsScuffling);
+        Assert.InRange(red.Visibility, 0.01f, 0.99f);
+        Assert.Contains(red, redColony.Ants);
+
+        RunFor(sim, sim.Settings.DeadAntFadeTime);
+        Assert.True(red.IsGone);
+        Assert.DoesNotContain(red, redColony.Ants);
+
+        var newborn = sim.HatchAnt(redColony);
+        Assert.Same(red, newborn);
+        Assert.True(newborn.IsAlive);
+        Assert.Equal(sim.Settings.AntMaxHealth, newborn.Health);
+        Assert.Equal(1f, newborn.Visibility);
+        Assert.Equal(2, sim.Ants.Count);
+    }
+
+    [Fact]
+    public void AntDyingWhileCarrying_DropsItsCargoAndABodySugar()
+    {
+        var sim = CreateDuel(snatchChance: 0f);
+        var (red, blue) = (sim.Ants[0], sim.Ants[1]);
+        var cargo = sim.SpawnSugarAt(red.Position);
+        sim.Step(Frame);
+        Assert.Same(cargo, red.CarriedSugar);
+        red.Health = 1f;
+
+        Fight(sim, red, blue);
+
+        Assert.False(red.IsAlive);
+        Assert.Null(red.CarriedSugar);
+        Assert.True(cargo.IsOnGround);
+        Assert.Equal(2, sim.GroundSugarCount);
+    }
+
+    [Fact]
+    public void ANewAntHatches_EachTimeFiveCubesDecayAtTheNest()
+    {
+        var sim = CreateDuel(redAnts: 0, blueAnts: 0, tweak: s => s.StoredSugarLifetime = 10f);
+        var red = sim.Colonies[0];
+        void Store(int count)
+        {
+            for (int i = 0; i < count; i++)
+                sim.StoreInNest(red, sim.SpawnSugarAt(Vec2.Zero), red.NestPosition + new Vec2(i * 5, 0));
+        }
+
+        Store(4);
+        RunFor(sim, 10.1f);
+        Assert.Equal(0, red.LivingAntCount);
+        Assert.Equal(4, red.DecayedSinceLastBirth);
+
+        Store(1);
+        RunFor(sim, 10.1f);
+        var ant = Assert.Single(sim.Ants);
+        Assert.Same(red, ant.Colony);
+        Assert.True(ant.IsAlive);
+        Assert.True(Vec2.Distance(ant.Position, red.NestPosition) <= red.NestRadius + 2f);
+        Assert.Equal(0, red.DecayedSinceLastBirth);
+
+        Store(10);
+        RunFor(sim, 10.1f);
+        Assert.Equal(3, red.LivingAntCount);
+    }
+
+    [Fact]
+    public void SugarSpawnRate_RisesWhenAntsAreScarce_AndStopsWhenThereAreTooMany()
+    {
+        var sim = Create();
+        Assert.Equal(1f, sim.SugarSpawnBoost);
+
+        foreach (var ant in sim.Ants.Take(50)) sim.Kill(ant);
+        Assert.Equal(150, sim.LivingAntCount);
+        Assert.Equal(2f, sim.SugarSpawnBoost, 1e-3f);
+
+        for (int i = 0; i < 100; i++) sim.HatchAnt(sim.Colonies[1]);
+        Assert.Equal(250, sim.LivingAntCount);
+        Assert.Equal(0f, sim.SugarSpawnBoost);
+
+        int ground = sim.GroundSugarCount;
+        RunFor(sim, 3f);
+        Assert.True(sim.GroundSugarCount <= ground, "no new sugar should appear while overpopulated");
+    }
+
+    [Fact]
+    public void Restart_BringsBackTheStartingPopulation()
+    {
+        var sim = Create();
+        foreach (var ant in sim.Ants.Take(30)) sim.Kill(ant);
+        for (int i = 0; i < 10; i++) sim.HatchAnt(sim.Colonies[3]);
+        Assert.Equal(210, sim.Ants.Count);
+
+        sim.Restart();
+
+        Assert.All(sim.Colonies, c => Assert.Equal(50, c.LivingAntCount));
+        Assert.All(sim.Colonies, c => Assert.Equal(50, c.Ants.Count));
+        Assert.All(sim.Ants.Take(200), a => Assert.True(a.IsAlive && a.Health == sim.Settings.AntMaxHealth));
+        Assert.All(sim.Ants.Skip(200), a => Assert.True(a.IsGone));
+        Assert.Equal(new[] { 0, 1, 2, 3 }, sim.Ants.Take(200).Select(a => a.Colony.Id).Distinct());
+    }
+
+    [Fact]
+    public void NestArea_IsProportionalToTheLivingAntCount()
+    {
+        var sim = Create();
+        var red = sim.Colonies[0];
+        float areaPerAnt = sim.Settings.NestAreaPerAnt;
+        Assert.Equal(50 * areaPerAnt, MathF.PI * red.NestRadius * red.NestRadius, 0.01f);
+
+        foreach (var ant in red.Ants.Take(25).ToArray()) sim.Kill(ant);
+        Assert.Equal(25 * areaPerAnt, MathF.PI * red.NestRadius * red.NestRadius, 0.01f);
+
+        for (int i = 0; i < 75; i++) sim.HatchAnt(red);
+        Assert.Equal(100 * areaPerAnt, MathF.PI * red.NestRadius * red.NestRadius, 0.01f);
+
+        foreach (var ant in red.Ants.Where(a => a.IsAlive).ToArray()) sim.Kill(ant);
+        Assert.Equal(sim.Settings.MinNestRadius, red.NestRadius);
+    }
+
+    // ------------------------------------------------------------------ sugar clusters and pheromones
+
+    [Fact]
+    public void Sugar_AppearsInClustersOfFiveToTen()
+    {
+        var sim = Create();
+        float spacing = sim.Settings.SugarCubeSize + sim.Settings.SugarGap;
+
+        // Group cubes that are within a few cube widths of each other.
+        var groups = new List<List<Sugar>>();
+        foreach (var cube in sim.Sugar)
+        {
+            var near = groups.Where(g => g.Any(o => Vec2.Distance(o.Position, cube.Position) < spacing * 4f)).ToList();
+            var merged = near.SelectMany(g => g).Append(cube).ToList();
+            groups.RemoveAll(near.Contains);
+            groups.Add(merged);
+        }
+
+        Assert.All(groups, g => Assert.True(g.Count >= 2, "no cube should be on its own"));
+        Assert.True(groups.Average(g => g.Count) >= 5.0); // clusters favour the same far-from-nest areas, so some merge
+        Assert.All(sim.Sugar, a => Assert.All(sim.Sugar.Where(b => b != a), b =>
+            Assert.True(MathF.Abs(a.Position.X - b.Position.X) >= spacing - 1e-3f ||
+                        MathF.Abs(a.Position.Y - b.Position.Y) >= spacing - 1e-3f, "cubes should not overlap")));
+    }
+
+    [Fact]
+    public void SpawnSugarCluster_PlacesFiveToTenCubes_OrFewerIfCapped()
+    {
+        var sim = CreateDuel(redAnts: 0, blueAnts: 0);
+        int placed = sim.SpawnSugarCluster(new Vec2(400, 250));
+        Assert.InRange(placed, 5, 10);
+        Assert.All(sim.Sugar, s => Assert.True(Vec2.Distance(s.Position, new Vec2(400, 250)) < 20f));
+
+        Assert.Equal(3, sim.SpawnSugarCluster(new Vec2(200, 100), maxCubes: 3));
+    }
+
+    [Fact]
+    public void CarryingAnt_LaysATrailInItsColour_StrongestWhereItFoundTheSugar()
+    {
+        var sim = CreateDuel(blueAnts: 0);
+        var ant = sim.Ants[0];
+        var red = ant.Colony;
+        ant.Position = new Vec2(300, 250);
+        sim.SpawnSugarAt(ant.Position);
+        sim.Step(Frame);
+        Assert.True(ant.IsCarryingSugar);
+
+        RunFor(sim, 15f); // walking home along y = 250
+        Assert.True(ant.IsCarryingSugar);
+
+        var map = red.Pheromones;
+        float nearSugar = map.Sample(new Vec2(296, 250));
+        float halfway = map.Sample(ant.Position + new Vec2(4, 0));
+        Assert.True(nearSugar > 0f);
+        Assert.True(halfway > 0f);
+        Assert.True(nearSugar > halfway * 1.5f, $"trail should be stronger at the sugar: {nearSugar} vs {halfway}");
+        Assert.Equal(0f, CountPheromone(sim.Colonies[1].Pheromones));
+        Assert.Equal(0f, map.Sample(new Vec2(300, 300))); // only where it walked
+
+        // It evaporates.
+        float before = CountPheromone(map);
+        ant.Position = new Vec2(100, 250); // deliver, so it stops laying
+        RunFor(sim, sim.Settings.PheromoneLifetime);
+        Assert.True(CountPheromone(map) < before * 0.5f);
+    }
+
+    [Fact]
+    public void SearchingAnts_FollowTheirOwnTrail_TowardTheSugar_ButNotAnEnemysTrail()
+    {
+        // A red ant carries sugar from (500,250) home to (100,250), laying a trail.
+        var sim = CreateDuel(redAnts: 2, blueAnts: 1, tweak: s => s.EncounterRadius = 0f);
+        var (layer, follower, blue) = (sim.Ants[0], sim.Ants[1], sim.Ants[2]);
+        layer.Position = new Vec2(500, 250);
+        sim.SpawnSugarAt(layer.Position);
+        follower.Position = new Vec2(300, 400);
+        blue.Position = new Vec2(700, 400);
+        sim.Step(Frame);
+        RunFor(sim, 20f);
+        Assert.True(layer.IsCarryingSugar);
+
+        // Put a red and a blue ant on the trail, facing home: red turns around and follows it out to the sugar end.
+        follower.Position = new Vec2(340, 250);
+        follower.Heading = MathF.PI;
+        blue.Position = new Vec2(360, 250);
+        blue.Heading = MathF.PI;
+        sim.Step(Frame);
+        Assert.True(follower.IsFollowingTrail);
+        Assert.False(blue.IsFollowingTrail);
+
+        RunFor(sim, 12f);
+        Assert.True(follower.Position.X > 390f, $"red follower should have climbed the trail, at {follower.Position}");
+        Assert.True(MathF.Abs(follower.Position.Y - 250f) < 20f, $"and stayed on it, at {follower.Position}");
+    }
+
+    [Fact]
+    public void AntsLeaveAStaleTrailAlone_OnceItLedNowhere()
+    {
+        var sim = CreateDuel(redAnts: 2, blueAnts: 0);
+        var (layer, follower) = (sim.Ants[0], sim.Ants[1]);
+        layer.Position = new Vec2(500, 250);
+        sim.SpawnSugarAt(layer.Position); // the only cube: the trail leads to an empty spot
+        follower.Position = new Vec2(300, 450);
+        sim.Step(Frame);
+        RunFor(sim, 20f);
+
+        follower.Position = new Vec2(360, 250);
+        follower.Heading = 0f;
+        bool followed = false, gaveUp = false;
+        for (int i = 0; i < 60 * 30 && !gaveUp; i++)
+        {
+            sim.Step(Frame);
+            followed |= follower.IsFollowingTrail;
+            gaveUp = followed && follower.TrailIgnoreTime > 0f;
+        }
+        Assert.True(gaveUp, "should give up on the trail at its empty end");
+
+        RunFor(sim, 5f);
+        Assert.False(follower.IsFollowingTrail);
+    }
+
+    private static float CountPheromone(PheromoneMap map)
+    {
+        float total = 0f;
+        for (int y = 0; y < map.Height; y++)
+            for (int x = 0; x < map.Width; x++)
+                total += map[x, y];
+        return total;
+    }
 
     private static void RunFor(AntSimulation sim, float seconds)
     {

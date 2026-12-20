@@ -112,7 +112,8 @@ internal sealed class MainForm : Form
         _statusLabel.Text =
             $"{(_simulation.IsRunning ? "Running" : "Stopped")}  |  " +
             $"t = {_simulation.ElapsedTime:0.0}s  |  " +
-            $"{_simulation.GroundSugarCount} sugar on ground";
+            $"{_simulation.GroundSugarCount} sugar on ground  |  " +
+            $"ants: {string.Join("  ", _simulation.Colonies.Select(c => c.IsExtinct ? $"{c.Name} extinct" : $"{c.Name} {c.LivingAntCount}"))}";
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)

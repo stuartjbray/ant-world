@@ -1,11 +1,14 @@
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using AntWorld.Core;
 
 namespace AntWorld.Viewer;
 
 /// <summary>
-/// Draws the world: walls, nests with their stored sugar (fading to black as it decays), loose sugar,
-/// and ants (coloured by colony, with a heading line). This is the part Unity will replace.
+/// Draws the world: pheromone trails (tinted by colony), walls, nests (sized by population) with their stored sugar (fading to black as it decays), loose sugar,
+/// and ants (coloured by colony, with a heading line and, once hurt, a health bar; dead ants fade out).
+/// This is the part Unity will replace.
 /// </summary>
 internal sealed class GridView : Control
 {
@@ -18,9 +21,16 @@ internal sealed class GridView : Control
     private readonly SolidBrush _groundBrush = new(Color.FromArgb(26, 26, 30));
     private readonly Color _wallColor = Color.FromArgb(150, 140, 125);
     private readonly Pen _scufflePen = new(Color.FromArgb(255, 220, 80), 1.5f);
+    private readonly SolidBrush _healthBackBrush = new(Color.FromArgb(160, 60, 20, 20));
+    private readonly SolidBrush _healthBrush = new(Color.FromArgb(120, 220, 90));
     private readonly SolidBrush[] _sugarBrushes;
     private readonly Font _labelFont = new("Segoe UI", 9f, FontStyle.Bold);
     private readonly ColonyPaint[] _colonyPaint;
+    private Bitmap? _trailBitmap;
+    private int[] _trailPixels = [];
+
+    private const float TrailFullStrength = 0.25f; // pheromone level drawn at full opacity
+    private const int TrailMaxAlpha = 110;
 
     private sealed record ColonyPaint(SolidBrush Ant, Pen Heading, SolidBrush NestFill, Pen NestRing, string Label) : IDisposable
     {
@@ -64,7 +74,7 @@ internal sealed class GridView : Control
         if (colony.ThieveryMultiplier > 1f) traits.Add("thieves");
         if (colony.SpeedMultiplier > 1f) traits.Add("fast");
         if (colony.SenseMultiplier > 1f) traits.Add("keen senses");
-        if (colony.Aggression > 0f || colony.PushMultiplier > 1f) traits.Add("aggressive");
+        if (colony.Aggression > 0.5f || colony.PushMultiplier > 1f) traits.Add("aggressive");
         return traits.Count == 0 ? colony.Name : $"{colony.Name} - {string.Join(", ", traits)}";
     }
 
@@ -96,15 +106,20 @@ internal sealed class GridView : Control
             g.DrawLine(_gridPen, originX, originY + y * scale, originX + gridW * scale, originY + y * scale);
         g.DrawRectangle(_borderPen, originX, originY, gridW * scale - 1, gridH * scale - 1);
 
+        DrawTrails(g, originX, originY, scale);
+
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
-        // Colony names and traits, in the corner nearest each nest.
+        // Colony names and traits, just above each nest (below it if the nest is near the top edge).
         foreach (var colony in _simulation.Colonies)
         {
             var paint = _colonyPaint[colony.Id];
             var size = g.MeasureString(paint.Label, _labelFont);
-            float x = colony.NestPosition.X < gridW / 2f ? originX + 6 : originX + gridW * scale - size.Width - 6;
-            float y = colony.NestPosition.Y > gridH / 2f ? originY + 4 : originY + gridH * scale - size.Height - 4;
+            var nest = ToScreen(colony.NestPosition);
+            float gap = colony.NestRadius * scale + 14;
+            float x = Math.Clamp(nest.X - size.Width / 2, originX + 2, originX + gridW * scale - size.Width - 2);
+            float y = nest.Y - gap - size.Height;
+            if (y < originY + 2) y = nest.Y + gap;
             g.DrawString(paint.Label, _labelFont, paint.Ant, x, y);
         }
 
@@ -147,13 +162,36 @@ internal sealed class GridView : Control
         const float carryOffset = 5f;
         foreach (var ant in _simulation.Ants)
         {
+            if (ant.IsGone) continue;
+
             var paint = _colonyPaint[ant.Colony.Id];
             var p = ToScreen(ant.Position);
             var dir = ant.Direction;
             var tip = new PointF(p.X + dir.X * headingLength, p.Y - dir.Y * headingLength);
 
+            if (!ant.IsAlive)
+            {
+                // A dead ant: greyed body, fading out.
+                int alpha = (int)(Math.Clamp(ant.Visibility, 0f, 1f) * 200);
+                var grey = Color.FromArgb(alpha, Blend(paint.Ant.Color, Color.Gray));
+                using var pen = new Pen(grey, 1.5f);
+                using var brush = new SolidBrush(grey);
+                g.DrawLine(pen, p, tip);
+                g.FillEllipse(brush, p.X - antRadius, p.Y - antRadius, antRadius * 2, antRadius * 2);
+                continue;
+            }
+
             g.DrawLine(paint.Heading, p, tip);
             g.FillEllipse(paint.Ant, p.X - antRadius, p.Y - antRadius, antRadius * 2, antRadius * 2);
+
+            float health = ant.Health / _simulation.Settings.AntMaxHealth;
+            if (health < 1f)
+            {
+                const float barWidth = 8f, barHeight = 2f, barGap = 6f;
+                float bx = p.X - barWidth / 2, by = p.Y - barGap - barHeight;
+                g.FillRectangle(_healthBackBrush, bx, by, barWidth, barHeight);
+                g.FillRectangle(_healthBrush, bx, by, barWidth * Math.Clamp(health, 0f, 1f), barHeight);
+            }
 
             if (ant.CarriedSugar is { } carried)
             {
@@ -169,6 +207,69 @@ internal sealed class GridView : Control
         }
     }
 
+    /// <summary>
+    /// Renders all colonies' pheromone maps into one small bitmap (one pixel per cell, colours mixed by strength)
+    /// and stretches it over the world.
+    /// </summary>
+    private void DrawTrails(Graphics g, float originX, float originY, float scale)
+    {
+        var colonies = _simulation.Colonies;
+        if (colonies.Count == 0) return;
+        var first = colonies[0].Pheromones;
+        int w = first.Width, h = first.Height;
+
+        if (_trailBitmap == null || _trailBitmap.Width != w || _trailBitmap.Height != h)
+        {
+            _trailBitmap?.Dispose();
+            _trailBitmap = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            _trailPixels = new int[w * h];
+        }
+
+        var colors = colonies.Select(c => _colonyPaint[c.Id].Ant.Color).ToArray();
+        bool any = false;
+        for (int y = 0; y < h; y++)
+        {
+            int row = (h - 1 - y) * w; // bitmap rows go down, world +Y goes up
+            for (int x = 0; x < w; x++)
+            {
+                float r = 0, gr = 0, b = 0, weight = 0;
+                for (int c = 0; c < colonies.Count; c++)
+                {
+                    float v = colonies[c].Pheromones[x, y];
+                    if (v <= 0f) continue;
+                    float a = MathF.Min(1f, v / TrailFullStrength);
+                    r += colors[c].R * a; gr += colors[c].G * a; b += colors[c].B * a;
+                    weight += a;
+                }
+                if (weight <= 0f)
+                {
+                    _trailPixels[row + x] = 0;
+                    continue;
+                }
+                any = true;
+                int alpha = (int)(MathF.Min(1f, weight) * TrailMaxAlpha);
+                _trailPixels[row + x] = (alpha << 24) | ((int)(r / weight) << 16) | ((int)(gr / weight) << 8) | (int)(b / weight);
+            }
+        }
+        if (!any) return;
+
+        var data = _trailBitmap.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        Marshal.Copy(_trailPixels, 0, data.Scan0, _trailPixels.Length);
+        _trailBitmap.UnlockBits(data);
+
+        var oldInterpolation = g.InterpolationMode;
+        var oldOffset = g.PixelOffsetMode;
+        g.InterpolationMode = InterpolationMode.Bilinear;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+        float cell = first.CellSize * scale;
+        g.DrawImage(_trailBitmap, originX, originY + (_simulation.Settings.GridHeight - h * first.CellSize) * scale, w * cell, h * cell);
+        g.InterpolationMode = oldInterpolation;
+        g.PixelOffsetMode = oldOffset;
+    }
+
+    private static Color Blend(Color a, Color b) =>
+        Color.FromArgb((a.R + b.R) / 2, (a.G + b.G) / 2, (a.B + b.B) / 2);
+
     protected override void Dispose(bool disposing)
     {
         if (disposing)
@@ -177,6 +278,9 @@ internal sealed class GridView : Control
             _borderPen.Dispose();
             _groundBrush.Dispose();
             _scufflePen.Dispose();
+            _healthBackBrush.Dispose();
+            _healthBrush.Dispose();
+            _trailBitmap?.Dispose();
             _labelFont.Dispose();
             foreach (var brush in _sugarBrushes) brush.Dispose();
             foreach (var paint in _colonyPaint) paint.Dispose();

@@ -12,7 +12,9 @@ namespace AntWorld.Core
 
     /// <summary>
     /// A single ant agent. State is read-only from outside; only <see cref="AntSimulation"/> changes it.
-    /// The same Ant instances are reused across restarts, so a view can map Id -> visual once.
+    /// Ant objects are pooled: once a dead ant has faded away (<see cref="IsGone"/>) the object is reused for
+    /// a newborn ant, possibly of another colony, keeping its <see cref="Id"/>. A view can map Id -> visual once,
+    /// but should re-read <see cref="Colony"/> each frame.
     /// </summary>
     public sealed class Ant
     {
@@ -22,11 +24,23 @@ namespace AntWorld.Core
             Colony = colony;
         }
 
-        /// <summary>Stable index of this ant across all colonies (0..total-1).</summary>
+        /// <summary>Index of this ant in <see cref="AntSimulation.Ants"/>.</summary>
         public int Id { get; }
 
-        /// <summary>The colony this ant belongs to.</summary>
-        public Colony Colony { get; }
+        /// <summary>The colony this ant belongs to. Can change when a faded-away ant object is reused.</summary>
+        public Colony Colony { get; internal set; }
+
+        /// <summary>Hit points, from <see cref="SimulationSettings.AntMaxHealth"/> down to 0. Each fight takes some away.</summary>
+        public float Health { get; internal set; }
+
+        /// <summary>False once the ant has died. Dead ants lie still, fading away, and take no part in anything.</summary>
+        public bool IsAlive { get; internal set; } = true;
+
+        /// <summary>1 while alive; falls to 0 as a dead ant fades away. Use it as the ant's opacity.</summary>
+        public float Visibility { get; internal set; } = 1f;
+
+        /// <summary>True once a dead ant has faded away completely. Hide it; the object may be reused later.</summary>
+        public bool IsGone => !IsAlive && Visibility <= 0f;
 
         /// <summary>Position in grid units, within [0, GridWidth] x [0, GridHeight].</summary>
         public Vec2 Position { get; internal set; }
@@ -63,6 +77,9 @@ namespace AntWorld.Core
         /// <summary>True while an aggressive ant is heading for any enemy it can sense.</summary>
         public bool IsLookingForFight { get; internal set; }
 
+        /// <summary>True while a searching ant is following its colony's pheromone trail toward sugar.</summary>
+        public bool IsFollowingTrail { get; internal set; }
+
         /// <summary>True while the ant is following a wall it bumped into, before heading for its target again.</summary>
         public bool IsFollowingWall => DetourTimeLeft > 0f;
 
@@ -77,7 +94,13 @@ namespace AntWorld.Core
         internal int DetourSide;           // +1 / -1: which way along the wall it is following
         internal int DetourStreak;         // wall hits in quick succession; each one follows the wall for longer
         internal float TimeSinceDetour = float.MaxValue;
+        internal float TrailIgnoreTime;    // after a trail led nowhere, ignore trails for a while
+        internal float TrailStrength;
+        internal float TrailHeading;       // the way along the trail a following ant chose to go      // pheromone laid per second while carrying; fades on the way home
 
-        public override string ToString() => $"{Colony.Name} ant {Id} @ {Position} ({State})";
+        public override string ToString() =>
+            IsAlive ? $"{Colony.Name} ant {Id} @ {Position} ({State}, {Health:0} hp)"
+            : IsGone ? $"{Colony.Name} ant {Id} (gone)"
+            : $"{Colony.Name} ant {Id} @ {Position} (dead)";
     }
 }

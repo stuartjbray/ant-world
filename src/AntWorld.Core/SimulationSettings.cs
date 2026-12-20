@@ -12,7 +12,10 @@ namespace AntWorld.Core
         /// <summary>Display colour as "#RRGGBB".</summary>
         public string ColorHex { get; set; } = "#FFFFFF";
 
-        /// <summary>Nest centre in grid units. Ants start around it and bring sugar back to it.</summary>
+        /// <summary>
+        /// Nest centre in grid units. Ants bring sugar back to it and new ants hatch there.
+        /// Ignored while <see cref="SimulationSettings.RandomNestPositions"/> is on.
+        /// </summary>
         public Vec2 NestPosition { get; set; }
 
         public int AntCount { get; set; } = 50;
@@ -38,7 +41,7 @@ namespace AntWorld.Core
         /// 0..1: chance, each time an ant picks a new wander direction, that it goes looking for a fight
         /// and heads for any enemy it can sense. 0 = never seeks fights.
         /// </summary>
-        public float Aggression { get; set; } = 0f;
+        public float Aggression { get; set; } = 0.35f;
 
         public ColonySettings Clone() => (ColonySettings)MemberwiseClone();
     }
@@ -59,7 +62,8 @@ namespace AntWorld.Core
 
         /// <summary>
         /// The colonies. Ants of different colonies are enemies.
-        /// Default: four colonies of 50 ants, one near each corner.
+        /// Default: four colonies of 50 ants (nests placed at random unless RandomNestPositions is off). All of them pick fights (Aggression 0.35);
+        /// Purple far more often.
         /// </summary>
         public List<ColonySettings> Colonies { get; set; } = new List<ColonySettings>
         {
@@ -68,18 +72,36 @@ namespace AntWorld.Core
             // Fast.
             new ColonySettings { Name = "Blue", ColorHex = "#3E7BFA", NestPosition = new Vec2(650f, 375f), AntCount = 50, SpeedMultiplier = 1.4f },
             // Keen senses.
-            new ColonySettings { Name = "Green", ColorHex = "#30A46C", NestPosition = new Vec2(150f, 125f), AntCount = 50, SenseMultiplier = 1.6f },
-            // Aggressive: go looking for fights and shove enemies twice as hard.
-            new ColonySettings { Name = "Purple", ColorHex = "#9B5DE5", NestPosition = new Vec2(650f, 125f), AntCount = 50, Aggression = 0.5f, PushMultiplier = 2f },
+            new ColonySettings { Name = "Green", ColorHex = "#30A46C", NestPosition = new Vec2(150f, 125f), AntCount = 50, SenseMultiplier = 3.0f },
+            // Very aggressive: go looking for fights most of the time, shove and hurt enemies twice as hard.
+            new ColonySettings { Name = "Purple", ColorHex = "#9B5DE5", NestPosition = new Vec2(650f, 125f), AntCount = 50, Aggression = 0.8f, PushMultiplier = 2f },
         };
 
-        /// <summary>Radius of each nest in grid units. Carrying ants deliver once inside it.</summary>
-        public float NestRadius { get; set; } = 10f;
+        /// <summary>
+        /// Nest area per living ant, in square grid units: a nest's area is this x its ant count, so it grows
+        /// and shrinks with the colony. Default 2 pi gives radius 10 at 50 ants. Carrying ants deliver once inside.
+        /// </summary>
+        public float NestAreaPerAnt { get; set; } = 2f * MathF.PI;
+
+        /// <summary>Smallest a nest's radius gets, however few ants it has.</summary>
+        public float MinNestRadius { get; set; } = 5f;
+
+        /// <summary>
+        /// True: on (re)start ants are scattered at random anywhere in the world (clear of walls).
+        /// False: they start inside their nests.
+        /// </summary>
+        public bool RandomStartPositions { get; set; } = true;
+
+        /// <summary>True: every (re)start places the nests at random, at least NestSpacing apart. False: use NestPosition.</summary>
+        public bool RandomNestPositions { get; set; } = true;
+
+        /// <summary>Smallest distance between two randomly placed nests (relaxed if they won't fit).</summary>
+        public float NestSpacing { get; set; } = 200f;
 
         // ---- Movement ----
 
         /// <summary>Ant walking speed in grid units per second.</summary>
-        public float AntSpeed { get; set; } = 10f;
+        public float AntSpeed { get; set; } = 20f;
 
         /// <summary>Minimum seconds between random direction changes while searching.</summary>
         public float MinDirectionChangeInterval { get; set; } = 4f;
@@ -97,24 +119,33 @@ namespace AntWorld.Core
         public float TurnRate { get; set; } = 6f;
 
         /// <summary>How far away an ant notices sugar and enemies (before colony multipliers).</summary>
-        public float SenseRadius { get; set; } = 30f;
+        public float SenseRadius { get; set; } = 60f;
 
         /// <summary>Ant body radius, used for bumping into walls.</summary>
         public float AntRadius { get; set; } = 1.5f;
 
         // ---- Sugar ----
 
-        /// <summary>Sugar cubes scattered on the ground at the start.</summary>
+        /// <summary>Sugar cubes scattered on the ground at the start, in clusters (the last may be smaller).</summary>
         public int InitialSugarCount { get; set; } = 80;
 
-        /// <summary>New sugar stops appearing while this many cubes are lying on the ground.</summary>
+        /// <summary>
+        /// New sugar stops appearing while this many cubes are lying on the ground; a cluster that would go
+        /// over is made smaller.
+        /// </summary>
         public int MaxGroundSugar { get; set; } = 100;
 
-        /// <summary>Minimum seconds between new sugar cubes appearing at random spots.</summary>
-        public float MinSugarSpawnInterval { get; set; } = 0.3f;
+        /// <summary>Fewest cubes in a sugar cluster. Each ant carries one cube, so a cluster takes many trips.</summary>
+        public int MinSugarClusterSize { get; set; } = 5;
 
-        /// <summary>Maximum seconds between new sugar cubes appearing at random spots.</summary>
-        public float MaxSugarSpawnInterval { get; set; } = 1.2f;
+        /// <summary>Most cubes in a sugar cluster.</summary>
+        public int MaxSugarClusterSize { get; set; } = 10;
+
+        /// <summary>Minimum seconds between new sugar clusters appearing at random spots.</summary>
+        public float MinSugarSpawnInterval { get; set; } = 3f;
+
+        /// <summary>Maximum seconds between new sugar clusters appearing at random spots.</summary>
+        public float MaxSugarSpawnInterval { get; set; } = 8f;
 
         /// <summary>Edge length of a sugar cube in grid units.</summary>
         public float SugarCubeSize { get; set; } = 3f;
@@ -134,7 +165,7 @@ namespace AntWorld.Core
         // ---- Enemy encounters ----
 
         /// <summary>Enemy ants closer than this start a scuffle.</summary>
-        public float EncounterRadius { get; set; } = 5f;
+        public float EncounterRadius { get; set; } = 10f;
 
         /// <summary>Speed (units/s) of the shove ants give each other. It decays quickly.</summary>
         public float PushStrength { get; set; } = 15f;
@@ -152,24 +183,89 @@ namespace AntWorld.Core
         public float SugarSnatchChance { get; set; } = 0.4f;
 
         /// <summary>Seconds after a scuffle during which an ant ignores enemies.</summary>
-        public float EncounterCooldown { get; set; } = 2.5f;
+        public float EncounterCooldown { get; set; } = 1.5f;
+
+        // ---- Pheromones ----
+
+        /// <summary>Edge length of a pheromone grid cell, in grid units.</summary>
+        public float PheromoneCellSize { get; set; } = 4f;
+
+        /// <summary>Pheromone an ant lays per second just after picking up sugar. 0 = no trails.</summary>
+        public float PheromoneDepositRate { get; set; } = 1f;
+
+        /// <summary>
+        /// Seconds over which a carrying ant's trail weakens (e-folding) on its way home. The trail is
+        /// therefore strongest at the sugar, so ants climbing it are led to the food rather than to the nest.
+        /// Keep it well below PheromoneLifetime: the older (sugar) end has evaporated for longer, which works
+        /// against this, and with equal values a trail is flat.
+        /// </summary>
+        public float PheromoneTrailFade { get; set; } = 45f;
+
+        /// <summary>Seconds for laid pheromone to evaporate (e-folding).</summary>
+        public float PheromoneLifetime { get; set; } = 75f;
+
+        /// <summary>How far ahead (in all directions) a searching ant smells for its colony's trail.</summary>
+        public float PheromoneSenseDistance { get; set; } = 20f;
+
+        /// <summary>Weakest pheromone an ant notices; weaker cells evaporate to nothing.</summary>
+        public float PheromoneThreshold { get; set; } = 0.01f;
+
+        /// <summary>Strongest a single cell can get.</summary>
+        public float PheromoneMax { get; set; } = 10f;
+
+        // ---- Health, death and birth ----
+
+        /// <summary>Health a newborn (or restarted) ant has.</summary>
+        public float AntMaxHealth { get; set; } = 100f;
+
+        /// <summary>
+        /// Health each ant loses at the end of a scuffle, times the opponent colony's PushMultiplier.
+        /// An ant at 0 health dies, drops a sugar cube (plus any it was carrying) and fades away.
+        /// </summary>
+        public float FightDamage { get; set; } = 25f;
+
+        /// <summary>Seconds a dead ant takes to fade away.</summary>
+        public float DeadAntFadeTime { get; set; } = 3f;
+
+        /// <summary>
+        /// A new ant hatches at a colony's nest each time this many cubes of sugar have decayed there.
+        /// 0 = no births.
+        /// </summary>
+        public int SugarPerNewAnt { get; set; } = 2;
+
+        /// <summary>
+        /// How strongly new ground sugar responds to population. The spawn rate is multiplied by
+        /// 1 + feedback x (1 - living ants / starting ants), clamped to [0, MaxSugarSpawnBoost]; so fewer ants
+        /// means more sugar, and too many means none. This keeps the total steady but does not favour any colony,
+        /// so colonies compete and can die out. 0 = no feedback.
+        /// </summary>
+        public float PopulationFeedback { get; set; } = 4f;
+
+        /// <summary>Upper limit on the sugar spawn rate (and ground sugar cap) multiplier from PopulationFeedback.</summary>
+        public float MaxSugarSpawnBoost { get; set; } = 4f;
+
+        /// <summary>
+        /// New sugar clusters go at the best of this many random spots: the one furthest from any nest.
+        /// 1 = anywhere; higher = sugar further from nests, so ants must travel for it.
+        /// </summary>
+        public int SugarSpotCandidates { get; set; } = 4;
 
         // ---- Walls ----
 
         /// <summary>Number of thin, wiggly, impassable walls placed at random on each (re)start.</summary>
-        public int WallCount { get; set; } = 10;
+        public int WallCount { get; set; } = 40;
 
         /// <summary>Shortest wall, in grid units.</summary>
-        public float MinWallLength { get; set; } = 40f;
+        public float MinWallLength { get; set; } = 50f;
 
         /// <summary>Longest wall, in grid units.</summary>
-        public float MaxWallLength { get; set; } = 140f;
+        public float MaxWallLength { get; set; } = 100f;
 
         /// <summary>Wall thickness in grid units.</summary>
-        public float WallThickness { get; set; } = 2f;
+        public float WallThickness { get; set; } = 5f;
 
         /// <summary>How much walls bend: random change in direction per 4-unit segment, in radians.</summary>
-        public float WallWiggliness { get; set; } = 0.2f;
+        public float WallWiggliness { get; set; } = 0.05f;
 
         /// <summary>Walls are kept at least this far from every nest centre.</summary>
         public float WallNestClearance { get; set; } = 50f;
@@ -215,7 +311,8 @@ namespace AntWorld.Core
                 Require(colony.PushMultiplier >= 0f, nameof(ColonySettings.PushMultiplier), $"of colony '{colony.Name}' cannot be negative");
                 Require(colony.Aggression >= 0f && colony.Aggression <= 1f, nameof(ColonySettings.Aggression), $"of colony '{colony.Name}' must be between 0 and 1");
             }
-            Require(NestRadius > 0f, nameof(NestRadius), "must be positive");
+            Require(NestAreaPerAnt >= 0f, nameof(NestAreaPerAnt), "cannot be negative");
+            Require(MinNestRadius > 0f, nameof(MinNestRadius), "must be positive");
             Require(AntSpeed >= 0f, nameof(AntSpeed), "cannot be negative");
             Require(MinDirectionChangeInterval > 0f, nameof(MinDirectionChangeInterval), "must be positive");
             Require(MaxDirectionChangeInterval >= MinDirectionChangeInterval, nameof(MaxDirectionChangeInterval),
@@ -228,6 +325,16 @@ namespace AntWorld.Core
             Require(MaxSugarSpawnInterval >= MinSugarSpawnInterval, nameof(MaxSugarSpawnInterval),
                 "must be >= MinSugarSpawnInterval");
             Require(SugarCubeSize > 0f, nameof(SugarCubeSize), "must be positive");
+            Require(MinSugarClusterSize >= 1, nameof(MinSugarClusterSize), "must be at least 1");
+            Require(MaxSugarClusterSize >= MinSugarClusterSize, nameof(MaxSugarClusterSize), "must be >= MinSugarClusterSize");
+            Require(PheromoneCellSize > 0f, nameof(PheromoneCellSize), "must be positive");
+            Require(PheromoneDepositRate >= 0f, nameof(PheromoneDepositRate), "cannot be negative");
+            Require(PheromoneTrailFade > 0f, nameof(PheromoneTrailFade), "must be positive");
+            Require(PheromoneLifetime > 0f, nameof(PheromoneLifetime), "must be positive");
+            Require(PheromoneLifetime > PheromoneTrailFade, nameof(PheromoneLifetime), "must be greater than PheromoneTrailFade, or trails point at the nest instead of the sugar");
+            Require(PheromoneSenseDistance > 0f, nameof(PheromoneSenseDistance), "must be positive");
+            Require(PheromoneThreshold > 0f, nameof(PheromoneThreshold), "must be positive");
+            Require(PheromoneMax > 0f, nameof(PheromoneMax), "must be positive");
             Require(SugarGap >= 0f, nameof(SugarGap), "cannot be negative");
             Require(StoredSugarLifetime >= 0f, nameof(StoredSugarLifetime), "cannot be negative");
             Require(SenseRadius >= 0f, nameof(SenseRadius), "cannot be negative");
@@ -239,6 +346,14 @@ namespace AntWorld.Core
             Require(ScuffleDuration > 0f, nameof(ScuffleDuration), "must be positive");
             Require(SugarSnatchChance >= 0f && SugarSnatchChance <= 1f, nameof(SugarSnatchChance), "must be between 0 and 1");
             Require(EncounterCooldown >= 0f, nameof(EncounterCooldown), "cannot be negative");
+            Require(AntMaxHealth > 0f, nameof(AntMaxHealth), "must be positive");
+            Require(FightDamage >= 0f, nameof(FightDamage), "cannot be negative");
+            Require(DeadAntFadeTime >= 0f, nameof(DeadAntFadeTime), "cannot be negative");
+            Require(SugarPerNewAnt >= 0, nameof(SugarPerNewAnt), "cannot be negative");
+            Require(PopulationFeedback >= 0f, nameof(PopulationFeedback), "cannot be negative");
+            Require(MaxSugarSpawnBoost >= 1f, nameof(MaxSugarSpawnBoost), "must be at least 1");
+            Require(SugarSpotCandidates >= 1, nameof(SugarSpotCandidates), "must be at least 1");
+            Require(NestSpacing >= 0f, nameof(NestSpacing), "cannot be negative");
             Require(WallCount >= 0, nameof(WallCount), "cannot be negative");
             Require(MinWallLength > 0f, nameof(MinWallLength), "must be positive");
             Require(MaxWallLength >= MinWallLength, nameof(MaxWallLength), "must be >= MinWallLength");

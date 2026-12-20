@@ -11,16 +11,21 @@ namespace AntWorld.Core
     /// Behaviour per ant:
     ///  - Searching: wanders, picking a new random direction every few seconds. Notices sugar within its
     ///    SenseRadius - on the ground, or stored at an enemy nest - and stumbles toward it; picks it up on contact.
+    ///    Smelling its own colony's pheromone trail, it follows the trail toward its stronger (sugar) end.
     ///    Aggressive colonies sometimes go looking for a fight instead and head for the nearest enemy.
-    ///  - ReturningToNest: stumbles home and drops the cube at the free spot nearest to itself
-    ///    (never overlapping other sugar), then heads out again.
+    ///  - ReturningToNest: stumbles home laying a pheromone trail in its colony's colour (strongest at the sugar,
+    ///    weakening on the way), and drops the cube at the free spot nearest to itself, then heads out again.
     ///  - Meeting an enemy: both ants stop, lean in and shove each other for a moment, then walk off
     ///    roughly away from each other and ignore enemies for a short cooldown. If only one of them was
-    ///    carrying sugar, the other may snatch it and take it home instead.
+    ///    carrying sugar, the other may snatch it and take it home instead. Each fight costs both ants health;
+    ///    an ant that runs out dies, drops a sugar cube (and any it carried) and fades away.
     ///  - Walls: ants can't pass through. On bumping into one they follow it for a moment, then try again.
     /// Clumsiness comes from a random wobble on the heading plus a limited turn rate.
-    /// New sugar appears at random spots while fewer than MaxGroundSugar cubes are on the ground.
-    /// Sugar stored at a nest slowly decays and disappears, making room for more.
+    /// New sugar appears in clusters of several cubes, preferring spots far from the nests, while fewer than
+    /// MaxGroundSugar cubes are on the ground. Nests are placed at random and grow and shrink with their colony.
+    /// Sugar stored at a nest slowly decays and disappears, making room for more. Every SugarPerNewAnt cubes
+    /// that decay at a nest hatch a new ant there. New ground sugar appears faster when ants are scarce, slower
+    /// (or not at all) when there are too many. That keeps the total steady but favours no colony, so a colony can die out.
     /// </summary>
     public sealed class AntSimulation
     {
@@ -41,11 +46,17 @@ namespace AntWorld.Core
                                                         // so they never cross or curl into pockets ants can't escape
         private const float MaxWallTurn = MathF.PI * 1.1f; // total bend allowed along one wall (no spirals)
         private const float DropSearchStep = 0.5f;      // resolution when searching for a free spot to drop sugar
+        private const int TrailSenseDirections = 16;   // directions an ant smells in when looking for a trail
+        private const float TrailOutwardBias = 0.4f;    // preference for trail directions leading away from the nest
+        private static readonly float[] TrailFanAngles = { 0f, -0.35f, 0.35f, -0.75f, 0.75f }; // smelling ahead while following
+        private const float TrailBoredomTime = 8f;      // seconds a trail that led nowhere puts an ant off trails
+        private const float NestEdgeMargin = 40f;       // random nests stay this far inside the world edges
 
         private static readonly float Sqrt3 = MathF.Sqrt(3f);
 
         private readonly Colony[] _colonies;
-        private readonly Ant[] _ants;
+        private readonly List<Ant> _ants = new List<Ant>();            // every ant object, indexed by Id
+        private readonly Stack<Ant> _goneAnts = new Stack<Ant>();         // faded-away ants, reused for newborns
         private readonly List<Sugar> _sugar = new List<Sugar>();          // every cube object, indexed by Id
         private readonly List<Sugar> _groundSugar = new List<Sugar>();    // cubes lying on the ground
         private readonly Stack<Sugar> _decayedSugar = new Stack<Sugar>(); // decayed cubes, reused for new sugar
@@ -67,19 +78,15 @@ namespace AntWorld.Core
             _random = _seedSource;
 
             _colonies = new Colony[Settings.Colonies.Count];
-            var ants = new List<Ant>();
             for (int c = 0; c < _colonies.Length; c++)
             {
-                var colony = new Colony(c, Settings.Colonies[c], Settings.NestRadius);
+                var colony = new Colony(c, Settings.Colonies[c], Settings.NestAreaPerAnt, Settings.MinNestRadius);
+                colony.TargetPopulation = Settings.Colonies[c].AntCount;
+                colony.Pheromones = new PheromoneMap(Settings.GridWidth, Settings.GridHeight, Settings.PheromoneCellSize);
                 for (int n = 0; n < Settings.Colonies[c].AntCount; n++)
-                {
-                    var ant = new Ant(ants.Count, colony);
-                    colony.AddAnt(ant);
-                    ants.Add(ant);
-                }
+                    _ants.Add(new Ant(_ants.Count, colony));
                 _colonies[c] = colony;
             }
-            _ants = ants.ToArray();
 
             Reset();
         }
@@ -90,8 +97,23 @@ namespace AntWorld.Core
         /// <summary>All colonies. Stable for the simulation's lifetime.</summary>
         public IReadOnlyList<Colony> Colonies => _colonies;
 
-        /// <summary>All ants of all colonies, indexed by <see cref="Ant.Id"/>. Stable for the simulation's lifetime.</summary>
+        /// <summary>
+        /// Every ant object, indexed by <see cref="Ant.Id"/>, including dead and faded-away ones (check
+        /// <see cref="Ant.IsAlive"/> and <see cref="Ant.IsGone"/>). Faded-away ants are reused for newborns, so the
+        /// list only grows when more ants exist at once than ever before. Objects are never discarded.
+        /// </summary>
         public IReadOnlyList<Ant> Ants => _ants;
+
+        /// <summary>Number of living ants across all colonies.</summary>
+        public int LivingAntCount
+        {
+            get
+            {
+                int count = 0;
+                foreach (var colony in _colonies) count += colony.LivingAntCount;
+                return count;
+            }
+        }
 
         /// <summary>
         /// Every sugar cube object, indexed by <see cref="AntWorld.Core.Sugar.Id"/>, including decayed ones
@@ -166,40 +188,141 @@ namespace AntWorld.Core
             // With a fixed seed the RNG is recreated so every restart replays the same run.
             _random = Settings.Seed.HasValue ? new Random(Settings.Seed.Value) : new Random(_seedSource.Next());
 
+            if (Settings.RandomNestPositions)
+                PlaceNestsAtRandom();
             GenerateWalls();
 
             foreach (var colony in _colonies)
-                colony.ClearStock();
-
-            foreach (var ant in _ants)
             {
-                // Start inside the nest, facing outwards.
-                float angle = RandomAngle();
-                float distance = MathF.Sqrt(RandomFloat()) * Settings.NestRadius;
-                ant.Position = ClampToWorld(ant.Colony.NestPosition + Vec2.FromAngle(angle) * distance);
-                ant.Heading = angle;
-                ant.Speed = Settings.AntSpeed * ant.Colony.SpeedMultiplier;
-                ant.SenseRadius = Settings.SenseRadius * ant.Colony.SenseMultiplier;
-                ant.State = AntState.Searching;
+                colony.ClearStock();
+                colony.ClearAnts();
+                colony.LivingAntCount = 0;
+                colony.DecayedSinceLastBirth = 0;
+                colony.Pheromones.Clear();
+            }
+
+            // The first ants go back to their original colonies; any extra objects (from births) are put away.
+            _goneAnts.Clear();
+            int id = 0;
+            foreach (var colony in _colonies)
+            {
+                for (int n = 0; n < colony.TargetPopulation; n++)
+                    BringToLife(_ants[id++], colony, atNest: !Settings.RandomStartPositions);
+            }
+            for (int i = _ants.Count - 1; i >= id; i--)
+            {
+                var ant = _ants[i];
+                ant.IsAlive = false;
+                ant.Visibility = 0f;
                 ant.CarriedSugar = null;
                 ant.ScuffleOpponent = null;
-                ant.ScuffleTimeLeft = 0f;
-                ant.EncounterCooldown = 0f;
-                ant.DetourTimeLeft = 0f;
-                ant.DetourSide = 0;
-                ant.DetourStreak = 0;
-                ant.TimeSinceDetour = float.MaxValue;
-                ant.PushVelocity = Vec2.Zero;
-                ant.TimeUntilDirectionChange = RandomDirectionInterval();
-                ant.IsLookingForFight = RandomFloat() < ant.Colony.Aggression;
+                _goneAnts.Push(ant);
             }
 
             _sugar.Clear();
             _groundSugar.Clear();
             _decayedSugar.Clear();
-            for (int i = 0; i < Settings.InitialSugarCount; i++)
-                SpawnSugarAt(RandomSugarSpot());
+            while (_groundSugar.Count < Settings.InitialSugarCount)
+            {
+                int placed = SpawnSugarCluster(NewSugarSpot(), Settings.InitialSugarCount - _groundSugar.Count);
+                if (placed == 0) break;
+            }
             _timeUntilSugarSpawn = RandomSugarSpawnInterval();
+        }
+
+        /// <summary>
+        /// Makes <paramref name="ant"/> a fresh, healthy member of <paramref name="colony"/>: inside its nest
+        /// facing outwards, or at a random spot facing a random way.
+        /// </summary>
+        private void BringToLife(Ant ant, Colony colony, bool atNest)
+        {
+            ant.Colony = colony;
+            colony.AddAnt(ant);
+            colony.LivingAntCount++;
+
+            float angle = RandomAngle();
+            if (atNest)
+            {
+                float distance = MathF.Sqrt(RandomFloat()) * colony.NestRadius;
+                ant.Position = ClampToWorld(colony.NestPosition + Vec2.FromAngle(angle) * distance);
+            }
+            else
+            {
+                ant.Position = RandomAntSpot();
+            }
+            ant.Heading = angle;
+            ant.IsFollowingTrail = false;
+            ant.TrailIgnoreTime = 0f;
+            ant.TrailStrength = 0f;
+            ant.Speed = Settings.AntSpeed * colony.SpeedMultiplier;
+            ant.SenseRadius = Settings.SenseRadius * colony.SenseMultiplier;
+            ant.Health = Settings.AntMaxHealth;
+            ant.IsAlive = true;
+            ant.Visibility = 1f;
+            ant.State = AntState.Searching;
+            ant.CarriedSugar = null;
+            ant.ScuffleOpponent = null;
+            ant.ScuffleTimeLeft = 0f;
+            ant.EncounterCooldown = 0f;
+            ant.DetourTimeLeft = 0f;
+            ant.DetourSide = 0;
+            ant.DetourStreak = 0;
+            ant.TimeSinceDetour = float.MaxValue;
+            ant.PushVelocity = Vec2.Zero;
+            ant.TimeUntilDirectionChange = RandomDirectionInterval();
+            ant.IsLookingForFight = RandomFloat() < colony.Aggression;
+        }
+
+        /// <summary>A new ant hatches at the colony's nest, reusing a faded-away ant object if there is one.</summary>
+        internal Ant HatchAnt(Colony colony)
+        {
+            Ant ant;
+            if (_goneAnts.Count > 0)
+            {
+                ant = _goneAnts.Pop();
+            }
+            else
+            {
+                ant = new Ant(_ants.Count, colony);
+                _ants.Add(ant);
+            }
+            BringToLife(ant, colony, atNest: true);
+            return ant;
+        }
+
+        /// <summary>
+        /// The ant dies where it stands: it drops any sugar it was carrying, its body leaves a fresh sugar cube,
+        /// and it starts fading away.
+        /// </summary>
+        internal void Kill(Ant ant)
+        {
+            if (!ant.IsAlive) return;
+
+            ant.IsAlive = false;
+            ant.Health = 0f;
+            ant.Visibility = 1f;
+            ant.Colony.LivingAntCount--;
+            ant.ScuffleOpponent = null;
+            ant.ScuffleTimeLeft = 0f;
+            ant.PushVelocity = Vec2.Zero;
+            ant.DetourTimeLeft = 0f;
+            ant.IsLookingForFight = false;
+            ant.State = AntState.Searching;
+
+            var dropAt = ant.Position;
+            if (ant.CarriedSugar is { } carried)
+            {
+                ant.CarriedSugar = null;
+                carried.CarriedBy = null;
+                carried.Position = ant.Position;
+                _groundSugar.Add(carried);
+
+                // Put the body's cube beside the dropped one, unless that would be in a wall.
+                var beside = ClampToWorld(ant.Position + Vec2.FromAngle(RandomAngle()) * (Settings.SugarCubeSize + Settings.SugarGap));
+                if (!NearAWall(beside, Settings.WallThickness / 2f + Settings.SugarCubeSize * 0.71f))
+                    dropAt = beside;
+            }
+            SpawnSugarAt(dropAt);
         }
 
         /// <summary>Puts a sugar cube on the ground, reusing a decayed cube object if there is one.</summary>
@@ -316,9 +439,15 @@ namespace AntWorld.Core
         {
             SpawnSugarOverTime(h);
             DecayStoredSugar(h);
+            FadeDeadAnts(h);
+            EvaporatePheromones(h);
 
-            foreach (var ant in _ants)
-                UpdateAnt(ant, h);
+            // Births can add ants to the list mid-tick; newborns wait for the next tick.
+            for (int i = 0, count = _ants.Count; i < count; i++)
+            {
+                if (_ants[i].IsAlive)
+                    UpdateAnt(_ants[i], h);
+            }
 
             StartNewScuffles();
             ElapsedTime += h;
@@ -326,12 +455,184 @@ namespace AntWorld.Core
 
         private void SpawnSugarOverTime(float h)
         {
-            _timeUntilSugarSpawn -= h;
+            // Fewer ants than at the start -> sugar appears faster; more -> slower, or not at all.
+            float boost = SugarSpawnBoost;
+            _timeUntilSugarSpawn -= h * boost;
             if (_timeUntilSugarSpawn > 0f) return;
 
             _timeUntilSugarSpawn = RandomSugarSpawnInterval();
-            if (_groundSugar.Count < Settings.MaxGroundSugar)
-                SpawnSugarAt(RandomSugarSpot());
+            int room = (int)(Settings.MaxGroundSugar * MathF.Max(1f, boost)) - _groundSugar.Count;
+            if (room > 0)
+                SpawnSugarCluster(NewSugarSpot(), room);
+        }
+
+        /// <summary>
+        /// Scatters a cluster of MinSugarClusterSize..MaxSugarClusterSize cubes (at most <paramref name="maxCubes"/>)
+        /// close together around <paramref name="center"/>, not overlapping each other or walls.
+        /// Returns how many were placed.
+        /// </summary>
+        internal int SpawnSugarCluster(Vec2 center, int maxCubes = int.MaxValue)
+        {
+            int target = Math.Min(maxCubes, Settings.MinSugarClusterSize +
+                _random.Next(Settings.MaxSugarClusterSize - Settings.MinSugarClusterSize + 1));
+            float spacing = Settings.SugarCubeSize + Settings.SugarGap;
+            float wallClearance = Settings.WallThickness / 2f + Settings.SugarCubeSize + Settings.AntRadius;
+            var placed = new List<Vec2>(target);
+
+            for (int attempt = 0; attempt < target * 30 && placed.Count < target; attempt++)
+            {
+                // The area searched grows with the cluster, so cubes pack loosely around the centre.
+                float radius = spacing * (0.6f * MathF.Sqrt(placed.Count + 1) + attempt * 0.02f);
+                var p = placed.Count == 0 && attempt == 0
+                    ? center
+                    : center + Vec2.FromAngle(RandomAngle()) * (MathF.Sqrt(RandomFloat()) * radius);
+
+                if (p.X < EdgeMargin || p.X > Settings.GridWidth - EdgeMargin ||
+                    p.Y < EdgeMargin || p.Y > Settings.GridHeight - EdgeMargin) continue;
+                if (NearAWall(p, wallClearance)) continue;
+
+                bool overlaps = false;
+                foreach (var q in placed)
+                    if (MathF.Abs(q.X - p.X) < spacing && MathF.Abs(q.Y - p.Y) < spacing) { overlaps = true; break; }
+                foreach (var g in _groundSugar)
+                {
+                    if (overlaps) break;
+                    overlaps = MathF.Abs(g.Position.X - p.X) < spacing && MathF.Abs(g.Position.Y - p.Y) < spacing;
+                }
+                if (overlaps) continue;
+
+                placed.Add(p);
+            }
+
+            foreach (var p in placed)
+                SpawnSugarAt(p);
+            return placed.Count;
+        }
+
+        private void EvaporatePheromones(float h)
+        {
+            float factor = MathF.Exp(-h / Settings.PheromoneLifetime);
+            foreach (var colony in _colonies)
+                colony.Pheromones.Evaporate(factor, Settings.PheromoneThreshold * 0.5f);
+        }
+
+        /// <summary>A carrying ant marks the ground it walks over; its trail weakens the further it gets from the sugar.</summary>
+        private void LayPheromone(Ant ant, float h)
+        {
+            if (Settings.PheromoneDepositRate <= 0f) return;
+            ant.Colony.Pheromones.Deposit(ant.Position, Settings.PheromoneDepositRate * ant.TrailStrength * h, Settings.PheromoneMax);
+            ant.TrailStrength *= MathF.Exp(-h / Settings.PheromoneTrailFade);
+        }
+
+        /// <summary>
+        /// Where the colony's trail leads, or null if there's none to follow.
+        /// Not yet on a trail: smells all round and heads for the strongest smell, preferring directions that
+        /// lead away from the nest (new sugar spawns far from nests), which turns the ant onto the trail.
+        /// Already following: smells only in a forward fan, so it keeps going along the trail rather than
+        /// turning back; when nothing ahead smells any more, the trail has ended.
+        /// Each smell takes the strongest cell in a 3x3 patch, so a thin, wobbly trail isn't missed.
+        /// </summary>
+        private float? TrailDirection(Ant ant, bool following)
+        {
+            var map = ant.Colony.Pheromones;
+            var awayFromNest = (ant.Position - ant.Colony.NestPosition).Normalized;
+            float bestScore = 0f;
+            float? best = null;
+
+            // While following, the fan points the way the ant chose to go along the trail, not the way it happens to
+            // face mid-turn; otherwise a freshly turned ant smells the trail behind it and doubles back.
+            int count = following ? TrailFanAngles.Length : TrailSenseDirections;
+            for (int k = 0; k < count; k++)
+            {
+                float angle = (following ? ant.TrailHeading : ant.Heading) + (following ? TrailFanAngles[k] : k * TwoPi / TrailSenseDirections);
+                var dir = Vec2.FromAngle(angle);
+                float v = map.SampleNearby(ant.Position + dir * Settings.PheromoneSenseDistance);
+                if (v < Settings.PheromoneThreshold) continue;
+                float score = v * (1f + TrailOutwardBias * Dot(dir, awayFromNest));
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    best = angle;
+                }
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// Multiplier on the sugar spawn rate from population feedback: 1 at the starting population, higher when
+        /// ants are scarce, lower (down to 0) when there are too many.
+        /// </summary>
+        public float SugarSpawnBoost
+        {
+            get
+            {
+                int target = 0;
+                foreach (var colony in _colonies) target += colony.TargetPopulation;
+                if (target == 0 || Settings.PopulationFeedback <= 0f) return 1f;
+
+                float ratio = (float)LivingAntCount / target;
+                return Clamp(1f + Settings.PopulationFeedback * (1f - ratio), 0f, Settings.MaxSugarSpawnBoost);
+            }
+        }
+
+        /// <summary>A cluster site: of a few random clear spots, the one furthest from its nearest nest.</summary>
+        private Vec2 NewSugarSpot()
+        {
+            Vec2 best = default;
+            float bestDistSq = -1f;
+            for (int k = 0; k < Settings.SugarSpotCandidates; k++)
+            {
+                var spot = RandomSugarSpot();
+                float nearest = float.MaxValue;
+                foreach (var colony in _colonies)
+                    nearest = MathF.Min(nearest, Vec2.DistanceSquared(spot, colony.NestPosition));
+                if (nearest > bestDistSq)
+                {
+                    bestDistSq = nearest;
+                    best = spot;
+                }
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// Scatters the nests at random, at least NestSpacing apart and away from the edges. If they won't fit,
+        /// the spacing is relaxed bit by bit.
+        /// </summary>
+        private void PlaceNestsAtRandom()
+        {
+            float margin = MathF.Min(NestEdgeMargin, MathF.Min(Settings.GridWidth, Settings.GridHeight) / 4f);
+            float spacing = Settings.NestSpacing;
+            for (int c = 0; c < _colonies.Length; c++)
+            {
+                Vec2 spot = default;
+                for (int attempt = 0; ; attempt++)
+                {
+                    if (attempt > 0 && attempt % 50 == 0) spacing *= 0.9f;
+                    spot = new Vec2(RandomRange(margin, Settings.GridWidth - margin), RandomRange(margin, Settings.GridHeight - margin));
+                    bool clear = true;
+                    for (int other = 0; other < c && clear; other++)
+                        clear = Vec2.DistanceSquared(spot, _colonies[other].NestPosition) >= Sq(spacing);
+                    if (clear || attempt > 2000) break;
+                }
+                _colonies[c].NestPosition = spot;
+            }
+        }
+
+        private void FadeDeadAnts(float h)
+        {
+            foreach (var ant in _ants)
+            {
+                if (ant.IsAlive || ant.Visibility <= 0f) continue;
+
+                ant.Visibility = Settings.DeadAntFadeTime > 0f ? ant.Visibility - h / Settings.DeadAntFadeTime : 0f;
+                if (ant.Visibility <= 0f)
+                {
+                    ant.Visibility = 0f;
+                    ant.Colony.RemoveAnt(ant);
+                    _goneAnts.Push(ant);
+                }
+            }
         }
 
         private void DecayStoredSugar(float h)
@@ -352,6 +653,12 @@ namespace AntWorld.Core
                         colony.RemoveFromStock(sugar, Settings.SugarCubeSize);
                         sugar.IsDecayed = true;
                         _decayedSugar.Push(sugar);
+
+                        if (Settings.SugarPerNewAnt > 0 && ++colony.DecayedSinceLastBirth >= Settings.SugarPerNewAnt)
+                        {
+                            colony.DecayedSinceLastBirth = 0;
+                            HatchAnt(colony);
+                        }
                     }
                 }
             }
@@ -376,8 +683,9 @@ namespace AntWorld.Core
                 {
                     // Both ants finish on the same tick; whichever is updated first settles the pair.
                     if (opponent.ScuffleOpponent == ant)
-                        MaybeSnatchSugar(ant, opponent);
-                    EndScuffle(ant);
+                        SettleFight(ant, opponent);
+                    if (!ant.IsAlive) return;
+                    EndScuffle(ant, opponent);
                 }
                 else
                 {
@@ -392,6 +700,9 @@ namespace AntWorld.Core
 
             if (!ant.IsScuffling)
                 Steer(ant, h);
+
+            if (ant.State == AntState.ReturningToNest)
+                LayPheromone(ant, h);
 
             Wobble(ant, h);
             Move(ant, walkSpeed, h);
@@ -411,6 +722,11 @@ namespace AntWorld.Core
                 ant.TimeUntilDirectionChange = RandomDirectionInterval();
                 ant.IsLookingForFight = RandomFloat() < ant.Colony.Aggression;
             }
+
+            bool wasFollowingTrail = ant.IsFollowingTrail;
+            ant.IsFollowingTrail = false;
+            if (ant.TrailIgnoreTime > 0f)
+                ant.TrailIgnoreTime -= h;
 
             // While following a wall, keep doing that rather than steering straight back into it.
             if (ant.IsFollowingWall) return;
@@ -439,6 +755,23 @@ namespace AntWorld.Core
                     var sugar = FindSugar(ant, ant.SenseRadius, ant.SenseRadius * ant.Colony.ThieveryMultiplier);
                     if (sugar != null)
                         targetAngle = (sugar.Position - ant.Position).Angle;
+                }
+
+                if (!targetAngle.HasValue && ant.TrailIgnoreTime <= 0f)
+                {
+                    targetAngle = TrailDirection(ant, wasFollowingTrail);
+                    ant.IsFollowingTrail = targetAngle.HasValue;
+                    if (targetAngle.HasValue)
+                        ant.TrailHeading = targetAngle.Value;
+
+                    // Reached the end of the trail and there's no sugar: it's stale. Wander off and ignore
+                    // trails for a while, rather than circling the empty spot until the trail evaporates.
+                    if (wasFollowingTrail && !targetAngle.HasValue)
+                    {
+                        ant.TrailIgnoreTime = TrailBoredomTime;
+                        ant.Heading = RandomAngle();
+                        ant.TimeUntilDirectionChange = RandomDirectionInterval();
+                    }
                 }
             }
 
@@ -564,6 +897,7 @@ namespace AntWorld.Core
                 sugar.CarriedBy = ant;
                 ant.CarriedSugar = sugar;
                 ant.State = AntState.ReturningToNest;
+                ant.TrailStrength = 1f;
                 ant.DetourTimeLeft = 0f;
             }
             else if (Vec2.DistanceSquared(ant.Position, ant.Colony.NestPosition) <= Sq(ant.Colony.NestRadius))
@@ -636,19 +970,19 @@ namespace AntWorld.Core
 
         // ------------------------------------------------------------------ enemy encounters
 
-        private bool CanEngage(Ant ant) => !ant.IsScuffling && ant.EncounterCooldown <= 0f;
+        private bool CanEngage(Ant ant) => ant.IsAlive && !ant.IsScuffling && ant.EncounterCooldown <= 0f;
 
         private void StartNewScuffles()
         {
             if (_colonies.Length < 2 || Settings.EncounterRadius <= 0f) return;
 
             float radiusSq = Sq(Settings.EncounterRadius);
-            for (int i = 0; i < _ants.Length; i++)
+            for (int i = 0; i < _ants.Count; i++)
             {
                 var a = _ants[i];
                 if (!CanEngage(a)) continue;
 
-                for (int j = i + 1; j < _ants.Length; j++)
+                for (int j = i + 1; j < _ants.Count; j++)
                 {
                     var b = _ants[j];
                     if (!a.IsEnemyOf(b) || !CanEngage(b)) continue;
@@ -682,6 +1016,17 @@ namespace AntWorld.Core
             b.PushVelocity += apart * (strength * a.Colony.PushMultiplier);
         }
 
+        /// <summary>End of a scuffle: maybe a snatch, then both ants are hurt (by the other's push strength).</summary>
+        private void SettleFight(Ant a, Ant b)
+        {
+            MaybeSnatchSugar(a, b);
+
+            a.Health -= Settings.FightDamage * b.Colony.PushMultiplier;
+            b.Health -= Settings.FightDamage * a.Colony.PushMultiplier;
+            if (a.Health <= 0f) Kill(a);
+            if (b.Health <= 0f) Kill(b);
+        }
+
         /// <summary>If exactly one of the two is carrying sugar, the other may grab it.</summary>
         private void MaybeSnatchSugar(Ant a, Ant b)
         {
@@ -698,11 +1043,11 @@ namespace AntWorld.Core
             sugar.CarriedBy = thief;
             thief.CarriedSugar = sugar;
             thief.State = AntState.ReturningToNest;
+            thief.TrailStrength = 1f;
         }
 
-        private void EndScuffle(Ant ant)
+        private void EndScuffle(Ant ant, Ant opponent)
         {
-            var opponent = ant.ScuffleOpponent!;
             var away = ant.Position - opponent.Position;
             float awayAngle = away.LengthSquared > 1e-8f ? away.Angle : RandomAngle();
 
@@ -763,7 +1108,7 @@ namespace AntWorld.Core
             float bestSq = Sq(radius);
             foreach (var other in _ants)
             {
-                if (!ant.IsEnemyOf(other) || other.IsScuffling) continue;
+                if (!other.IsAlive || !ant.IsEnemyOf(other) || other.IsScuffling) continue;
                 if (carryingOnly && !other.IsCarryingSugar) continue;
                 float dSq = Vec2.DistanceSquared(ant.Position, other.Position);
                 if (dSq <= bestSq)
@@ -781,6 +1126,19 @@ namespace AntWorld.Core
                 if (wall.IsWithin(p, distance))
                     return true;
             return false;
+        }
+
+        /// <summary>A random spot anywhere in the world where an ant doesn't touch a wall.</summary>
+        private Vec2 RandomAntSpot()
+        {
+            float clearance = Settings.WallThickness / 2f + Settings.AntRadius + 1f;
+            Vec2 spot = default;
+            for (int attempt = 0; attempt < 100; attempt++)
+            {
+                spot = new Vec2(RandomFloat() * Settings.GridWidth, RandomFloat() * Settings.GridHeight);
+                if (!NearAWall(spot, clearance)) break;
+            }
+            return spot;
         }
 
         /// <summary>A random spot away from the edges, walls, and every nest and its stored sugar.</summary>

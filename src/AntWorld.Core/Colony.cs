@@ -13,13 +13,19 @@ namespace AntWorld.Core
         private readonly List<Ant> _ants = new List<Ant>();
         private readonly List<Sugar> _stock = new List<Sugar>();
 
-        internal Colony(int id, ColonySettings settings, float nestRadius)
+        private readonly float _nestAreaPerAnt;
+        private readonly float _minNestRadius;
+        private int _livingAntCount;
+
+        internal Colony(int id, ColonySettings settings, float nestAreaPerAnt, float minNestRadius)
         {
+            _nestAreaPerAnt = nestAreaPerAnt;
+            _minNestRadius = minNestRadius;
             Id = id;
             Name = settings.Name;
             ColorHex = settings.ColorHex;
             NestPosition = settings.NestPosition;
-            NestRadius = nestRadius;
+            UpdateNestRadius();
             SpeedMultiplier = settings.SpeedMultiplier;
             SenseMultiplier = settings.SenseMultiplier;
             ThieveryMultiplier = settings.ThieveryMultiplier;
@@ -34,11 +40,17 @@ namespace AntWorld.Core
         /// <summary>Display colour as "#RRGGBB" (Unity: ColorUtility.TryParseHtmlString).</summary>
         public string ColorHex { get; }
 
-        /// <summary>Centre of the nest, in grid units.</summary>
-        public Vec2 NestPosition { get; }
+        /// <summary>Centre of the nest, in grid units. Chosen at random on every (re)start if RandomNestPositions is on.</summary>
+        public Vec2 NestPosition { get; internal set; }
 
-        /// <summary>A carrying ant delivers its sugar once it gets within this distance of the nest centre.</summary>
-        public float NestRadius { get; }
+        /// <summary>
+        /// A carrying ant delivers its sugar once it gets within this distance of the nest centre. The nest's
+        /// area is NestAreaPerAnt x the number of living ants, so it grows and shrinks with the colony.
+        /// </summary>
+        public float NestRadius { get; private set; }
+
+        /// <summary>This colony's pheromone trails, laid by ants carrying sugar home.</summary>
+        public PheromoneMap Pheromones { get; internal set; } = null!;
 
         /// <summary>See <see cref="ColonySettings.SpeedMultiplier"/>.</summary>
         public float SpeedMultiplier { get; }
@@ -55,7 +67,31 @@ namespace AntWorld.Core
         /// <summary>See <see cref="ColonySettings.Aggression"/>.</summary>
         public float Aggression { get; }
 
+        /// <summary>This colony's ants that are alive or still fading away after death.</summary>
         public IReadOnlyList<Ant> Ants => _ants;
+
+        /// <summary>How many of this colony's ants are alive.</summary>
+        public int LivingAntCount
+        {
+            get => _livingAntCount;
+            internal set
+            {
+                _livingAntCount = value;
+                UpdateNestRadius();
+            }
+        }
+
+        private void UpdateNestRadius() =>
+            NestRadius = MathF.Max(_minNestRadius, MathF.Sqrt(_nestAreaPerAnt * _livingAntCount / MathF.PI));
+
+        /// <summary>No living ants and no stored sugar left to hatch more: the colony is gone for good (until a restart).</summary>
+        public bool IsExtinct => LivingAntCount == 0 && StockCount == 0;
+
+        /// <summary>The population the colony started with; new sugar is steered toward keeping it there.</summary>
+        public int TargetPopulation { get; internal set; }
+
+        /// <summary>Stored cubes that have decayed since the last newborn ant (a new ant hatches every SugarPerNewAnt).</summary>
+        public int DecayedSinceLastBirth { get; internal set; }
 
         /// <summary>The sugar cubes stored at this nest (no particular order).</summary>
         public IReadOnlyList<Sugar> Stock => _stock;
@@ -67,6 +103,10 @@ namespace AntWorld.Core
         public float StockExtent { get; private set; }
 
         internal void AddAnt(Ant ant) => _ants.Add(ant);
+
+        internal void RemoveAnt(Ant ant) => _ants.Remove(ant);
+
+        internal void ClearAnts() => _ants.Clear();
 
         internal void AddToStock(Sugar sugar, Vec2 position, float cubeSize)
         {
@@ -97,6 +137,6 @@ namespace AntWorld.Core
         private float CubeReach(Sugar sugar, float cubeSize) =>
             Vec2.Distance(sugar.Position, NestPosition) + cubeSize * 0.7072f;
 
-        public override string ToString() => $"{Name} colony ({_ants.Count} ants, {StockCount} sugar)";
+        public override string ToString() => $"{Name} colony ({LivingAntCount} ants, {StockCount} sugar)";
     }
 }
