@@ -1,0 +1,38 @@
+@implements IDisposable
+
+@* Separate from App so that refreshing it doesn't re-render the settings while someone is typing in them. *@
+<div class="stats">
+    @foreach (var colony in Runner.Simulation.Colonies)
+    {
+        <span class="colony @(colony.IsExtinct ? "extinct" : "")">
+            <i style="background: @colony.ColorHex"></i>@colony.Name <b>@(colony.IsExtinct ? "extinct" : colony.LivingAntCount)</b>
+        </span>
+    }
+    <span>Sugar <b>@Runner.Simulation.GroundSugarCount</b></span>
+    <span>Time <b>@Clock(Runner.Simulation.ElapsedTime)</b></span>
+    @if (Runner.Simulation.IsRunning && Runner.ActualSpeed < Runner.Speed * 0.85f && _settled)
+    {
+        <span class="slow" title="This device can't simulate any faster">running at @($"{Runner.ActualSpeed:0.#}x")</span>
+    }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public SimulationRunner Runner { get; set; } = null!;
+
+    private float _speed = 1f;
+    private int _ticksAtSpeed;
+    private bool _settled; // ActualSpeed lags a speed change by a second or two
+
+    protected override void OnInitialized() => Runner.StatsChanged += OnStats;
+
+    private void OnStats()
+    {
+        if (_speed != Runner.Speed || !Runner.Simulation.IsRunning) { _speed = Runner.Speed; _ticksAtSpeed = 0; }
+        _settled = ++_ticksAtSpeed > 10;
+        StateHasChanged();
+    }
+
+    private static string Clock(float seconds) => $"{(int)seconds / 60}:{(int)seconds % 60:00}";
+
+    public void Dispose() => Runner.StatsChanged -= OnStats;
+}

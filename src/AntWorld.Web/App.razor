@@ -1,0 +1,56 @@
+<header class="toolbar">
+    <h1>Ant World</h1>
+    <div class="group">
+        <button class="primary" @onclick="TogglePlay">@(Sim.IsRunning ? "Pause" : "Play")</button>
+        <button @onclick="Sim.Restart">Restart</button>
+    </div>
+    <label class="group">
+        Speed
+        <input type="range" min="0" max="@(Speeds.Length - 1)" step="1" value="@_speedIndex" @oninput="OnSpeed"
+               aria-valuetext="@($"{Speeds[_speedIndex]:0.##}x")" />
+        <output class="speed">@($"{Speeds[_speedIndex]:0.##}x")</output>
+    </label>
+    <StatsBar Runner="_runner" />
+    <button class="settings-toggle" aria-expanded="@(_showSettings ? "true" : "false")" aria-controls="settings"
+            @onclick="() => _showSettings = !_showSettings">Settings</button>
+</header>
+
+<main class="@(_showSettings ? "with-settings" : "")">
+    <div class="world">
+        <canvas id="world" role="img" aria-label="Live view of four ant colonies foraging, fighting and carrying sugar home"></canvas>
+    </div>
+    @if (_showSettings)
+    {
+        <SettingsPanel Runner="_runner" />
+    }
+</main>
+
+@code {
+    private static readonly float[] Speeds = [0.1f, 0.25f, 0.5f, 0.75f, 1f, 1.5f, 2f, 3f, 5f, 10f];
+
+    private readonly SimulationRunner _runner = new();
+    private int _speedIndex = 4; // 1x
+    private bool _showSettings;
+
+    private AntSimulation Sim => _runner.Simulation;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        await _runner.StartAsync("world");
+        StateHasChanged();
+    }
+
+    private void TogglePlay()
+    {
+        if (Sim.IsRunning) Sim.Stop();
+        else Sim.Play();
+    }
+
+    private void OnSpeed(ChangeEventArgs e)
+    {
+        _speedIndex = int.Parse((string)e.Value!);
+        _runner.Speed = Speeds[_speedIndex];
+    }
+
+}

@@ -5,15 +5,30 @@ Four ant colonies, each with its own personality, forage for clusters of sugar a
 | Project | Purpose |
 |---|---|
 | `src/AntWorld.Core` | The library. `netstandard2.1`, C# 9, no dependencies, so it is Unity-compatible. |
+| `src/AntWorld.Web` | The website: the library compiled to WebAssembly (Blazor), drawn on a canvas. |
+| `src/Shared` | The settings panel's fields and save format, compiled into both the website and the viewer. |
 | `src/AntWorld.Viewer` | Temporary WinForms viewer with Play / Stop / Restart and a speed slider. Unity will replace it. |
 | `tests/AntWorld.Core.Tests` | xunit tests for the simulation rules. |
 
 ## Run
 
 ```
-dotnet run --project src/AntWorld.Viewer
+dotnet run --project src/AntWorld.Web      # website, at http://localhost:5080
+dotnet run --project src/AntWorld.Viewer   # desktop viewer
 dotnet test
 ```
+
+## Publish the website
+
+```
+dotnet publish src/AntWorld.Web -c Release -o publish
+```
+
+Upload everything in `publish/wwwroot` to any static host (GitHub Pages, Cloudflare Pages, itch.io). No server code is needed, and it works from a subfolder. On GitHub Pages, add an empty `.nojekyll` file beside `index.html`, or the `_framework` folder won't be served. Opening `index.html` straight from disk doesn't work; it has to come from a web server.
+
+For a faster simulation and a larger download, compile ahead of time. This needs the build tools once, from an administrator terminal: `dotnet workload install wasm-tools-net10`. Then add `-p:RunAOTCompilation=true` to the publish command.
+
+If a device can't keep up with the chosen speed, the page stays smooth, the simulation runs slower, and the toolbar shows the speed it is reaching.
 
 ## Behaviour (defaults in `SimulationSettings`)
 

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk.BlazorWebAssembly">
+
+  <!-- The website: AntWorld.Core compiled to WebAssembly, drawn on a canvas. Publishes to static files. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks> <!-- needed by [JSImport] -->
+    <UseSystemResourceKeys>false</UseSystemResourceKeys> <!-- keep readable exception messages; the panel shows them -->
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <OverrideHtmlAssetPlaceholders>true</OverrideHtmlAssetPlaceholders>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly" Version="10.0.16" />
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly.DevServer" Version="10.0.16" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\*.cs" LinkBase="Shared" />
+    <ProjectReference Include="..\AntWorld.Core\AntWorld.Core.csproj" />
+    <!-- The settings panel finds properties by name, so publishing must not trim them away. -->
+    <TrimmerRootAssembly Include="AntWorld.Core" />
+  </ItemGroup>
+
+</Project>

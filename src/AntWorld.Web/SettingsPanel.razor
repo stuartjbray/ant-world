@@ -1,0 +1,151 @@
+@using static AntWorld.Shared.SettingFields
+
+<aside id="settings" aria-label="Settings">
+    <div class="tabs" role="tablist">
+        <button role="tab" aria-selected="@(_world ? "false" : "true")" @onclick="() => _world = false">Colonies</button>
+        <button role="tab" aria-selected="@(_world ? "true" : "false")" @onclick="() => _world = true">World</button>
+    </div>
+
+    <div class="fields">
+        @if (!_world)
+        {
+            <p class="hint">Edits apply to the selected colonies.</p>
+            <div class="colony-toggles">
+                @for (int n = 0; n < _selected.Length; n++)
+                {
+                    int i = n;
+                    var colony = Sim.Colonies[i];
+                    <button style="--colony: @colony.ColorHex" aria-pressed="@(_selected[i] ? "true" : "false")"
+                            @onclick="() => _selected[i] = !_selected[i]">@colony.Name</button>
+                }
+            </div>
+        }
+        @foreach (var section in (_world ? WorldFields : ColonyFields).GroupBy(f => f.Section))
+        {
+            <details open @key="@((_world, section.Key))">
+                <summary>@section.Key</summary>
+                @foreach (var field in section)
+                {
+                    <label class="field" title="@field.Note" @key="field">
+                        <span>
+                            @field.Label@(field.Note.Length > 0 ? " *" : "")
+                            @if (IsMixed(field)) { <em>mixed</em> }
+                        </span>
+                        @if (field.IsBool)
+                        {
+                            <input type="checkbox" @bind:get="Value(field) >= 0.5f" @bind:set="v => Set(field, v ? 1m : 0m)" />
+                        }
+                        else
+                        {
+                            <input type="number" min="@field.Min" max="@field.Max" step="@field.Step" disabled="@(!_world && !_selected.Contains(true))"
+                                   @bind:get="(decimal?)Math.Round((decimal)Value(field), field.Decimals)" @bind:set="v => Set(field, v)" />
+                        }
+                    </label>
+                }
+            </details>
+        }
+        <p class="hint">* applies on Restart, or restarts now. Hover over the setting to see which.</p>
+    </div>
+
+    <footer>
+        <div class="group">
+            <button @onclick="Save" title="Remember these settings in this browser">Save</button>
+            <button @onclick="Load" title="Apply the settings saved in this browser">Load</button>
+            <button @onclick="Export" title="Download these settings as a file">Export</button>
+            <label class="button" title="Apply settings from a file">Import<InputFile OnChange="Import" accept=".json,application/json" /></label>
+        </div>
+        <p class="message @(_error ? "error" : "")" role="status">@_message</p>
+    </footer>
+</aside>
+
+@code {
+    [Parameter, EditorRequired] public SimulationRunner Runner { get; set; } = null!;
+
+    private bool _world;
+    private bool[] _selected = [];
+    private string _message = "";
+    private bool _error;
+
+    private AntSimulation Sim => Runner.Simulation;
+
+    protected override void OnInitialized() => _selected = Sim.Colonies.Select(_ => true).ToArray();
+
+    private IEnumerable<int> Selected => Enumerable.Range(0, _selected.Length).Where(i => _selected[i]);
+
+    /// <summary>The current value; for colonies, the first selected one's.</summary>
+    private float Value(Field field) =>
+        field.Get(_world ? Sim.Settings : Sim.Settings.Colonies[Selected.FirstOrDefault()]);
+
+    private bool IsMixed(Field field) =>
+        !_world && Selected.Any(i => MathF.Abs(field.Get(Sim.Settings.Colonies[i]) - Value(field)) > 1e-4f);
+
+    private void Set(Field field, decimal? value)
+    {
+        if (value == null) return; // the box was cleared: it goes back to the current value
+        float v = (float)Math.Clamp(value.Value, field.Min, field.Max);
+        Try(() =>
+        {
+            if (_world)
+            {
+                var settings = Sim.Settings.Clone();
+                field.Set(settings, v);
+                Sim.UpdateSettings(settings);
+            }
+            else
+            {
+                foreach (int i in Selected)
+                {
+                    var settings = Sim.Settings.Colonies[i].Clone();
+                    field.Set(settings, v);
+                    Sim.UpdateColonySettings(i, settings);
+                }
+                Runner.SendColonies();
+            }
+            return field.Note == OnRestart ? OnRestart : "";
+        });
+    }
+
+    private void Save() => Try(() =>
+        Renderer.Save(ToJson(Sim)) ? "Saved in this browser." : throw new InvalidOperationException("This browser is blocking storage. Use Export instead."));
+
+    private void Load() => Try(() => Renderer.Load() is { } json ? Apply(json) : "Nothing saved yet.");
+
+    private void Export() => Try(() =>
+    {
+        Renderer.Download("ant-world-settings.json", ToJson(Sim));
+        return "";
+    });
+
+    private async Task Import(InputFileChangeEventArgs e)
+    {
+        try
+        {
+            using var reader = new StreamReader(e.File.OpenReadStream());
+            string json = await reader.ReadToEndAsync();
+            Try(() => Apply(json));
+        }
+        catch (IOException ex) // too big or unreadable
+        {
+            Show(ex.Message, error: true);
+        }
+    }
+
+    private string Apply(string json)
+    {
+        int loaded = ApplyJson(json, Sim);
+        Runner.SendColonies();
+        return $"Loaded world + {loaded} colonies.";
+    }
+
+    private void Try(Func<string> action)
+    {
+        try { Show(action(), error: false); }
+        catch (System.Text.Json.JsonException) { Show("That isn't a settings file.", error: true); }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            Show(ex.Message.Split(" (Parameter")[0], error: true);
+        }
+    }
+
+    private void Show(string message, bool error) => (_message, _error) = (message, error);
+}
